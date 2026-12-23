@@ -1,12 +1,18 @@
 [project]
 name = "mei"
-version = "0.1.0a0"
+version = "0.1.0a1"
 description = "ghrah 组件开发与系统包管理命令"
 readme = "README.md"
 requires-python = "==3.15.*"
 license = "Apache-2.0"
 license-files = ["LICENSES/Apache-2.0.txt"]
-dependencies = []
+dependencies = [
+    "jsonschema>=4.26",
+    "packaging>=26.3",
+    "pydantic>=2.12,<3",
+    "pyyaml>=6.0.3,<7",
+    "referencing>=0.36",
+]
 
 [project.scripts]
 mei = "mei.cli:main"
@@ -23,6 +29,8 @@ dev = ["pytest>=8", "ruff>=0.16.8"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["integration: 真实 uv 和 pnpm 集成验证"]
+addopts = "-m 'not integration'"
 
 [tool.ruff]
 line-length = 100

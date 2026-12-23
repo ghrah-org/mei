@@ -1,0 +1,205 @@
+# SPDX-License-Identifier: Apache-2.0
+"""外部管理端的软件源。显式同步本地 Git，查询和事务只读已经核验的快照。"""
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+from mei.errors import MeiError
+from mei.index import _LIMIT, Index, _key
+from mei.package_metadata import SHA256
+
+_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+_COMMIT = re.compile("[a-f0-9]{40}|[a-f0-9]{64}")
+
+
+def _home() -> Path:
+    return (
+        Path(os.environ.get("MEI_HOME") or Path.home() / ".local/share/mei").expanduser().resolve()
+    )
+
+
+def _read(home: Path) -> dict:
+    path = home / "sources.json"
+    if not path.exists():
+        return {"schema": 1, "active": None, "sources": {}}
+    try:
+        data = json.loads(path.read_bytes())
+        sources = data["sources"]
+        if type(data["schema"]) is not int or data["schema"] != 1 or not isinstance(sources, dict):
+            raise ValueError
+        if data["active"] is not None and data["active"] not in sources:
+            raise ValueError
+        for name, source in sources.items():
+            if (
+                not _NAME.fullmatch(name)
+                or not Path(source["path"]).is_absolute()
+                or not _NAME.fullmatch(source["branch"])
+                or (source["commit"], source["sha256"]) != (None, None)
+                and not (_COMMIT.fullmatch(source["commit"]) and SHA256.fullmatch(source["sha256"]))
+            ):
+                raise ValueError
+        return data
+    except (TypeError, ValueError, KeyError) as exc:
+        raise MeiError(f"软件源配置无效 {path}") from exc
+
+
+def _cached(home: Path, source: dict) -> Index:
+    if not source["commit"]:
+        raise MeiError("软件源尚未同步，请先运行 mei sync")
+    index = Index.load(home / "snapshots" / source["commit"])
+    if index.digest != source["sha256"]:
+        raise MeiError("软件源快照摘要与同步记录不符")
+    index.commit = source["commit"]
+    return index
+
+
+def selected_index(explicit: Path | None) -> Index | None:
+    path = explicit or os.environ.get("MEI_INDEX")
+    if path:
+        return Index.load(Path(path))
+    home = _home()
+    data = _read(home)
+    if data["active"] is None:
+        return None
+    return _cached(home, data["sources"][data["active"]])
+
+
+def _git(repo: Path, *args: str, output=None) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_ALLOW_PROTOCOL="file",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_NO_REPLACE_OBJECTS="1",
+    )
+    result = subprocess.run(
+        ["git", "-c", f"core.hooksPath={os.devnull}", *args],
+        cwd=repo,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=output or subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode:
+        raise MeiError(
+            "Git 同步失败 " + (result.stderr.decode(errors="replace").strip() or args[0])
+        )
+    return result.stdout.decode().strip() if output is None else ""
+
+
+def _sync(home: Path, source: dict, tmp: Path) -> None:
+    """只导出固定路径的 Git 对象，不执行检出过滤器或仓库脚本。"""
+    repo = tmp / "repo"
+    repo.mkdir()
+    _git(repo, "init", "--quiet", "--bare")
+    _git(
+        repo,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--",
+        source["path"],
+        "refs/heads/" + source["branch"],
+    )
+    commit = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+    old = source["commit"]
+    if old:
+        _git(repo, "merge-base", "--is-ancestor", old, commit)
+    stage = tmp / "snapshot"
+    (stage / "pool").mkdir(parents=True)
+
+    def extract(revision: str, directory: Path, name: str, size: int):
+        obj = f"{revision}:{name}"
+        if int(_git(repo, "cat-file", "-s", obj)) > size:
+            raise MeiError(f"软件源文件过大 {name}")
+        with (directory / name).open("xb") as output:
+            _git(repo, "cat-file", "blob", obj, output=output)
+
+    extract(commit, stage, "index.json", _LIMIT)
+    index = Index.load(stage)
+    if old:
+        # 从 Git 恢复上一次的索引，以便本机缓存丢失或损坏后仍能同步。
+        extract(old, tmp, "index.json", _LIMIT)
+        prior = Index.load(tmp)
+        if prior.digest != source["sha256"]:
+            raise MeiError("旧提交与软件源记录不符")
+        entries = {_key(entry): entry["sha256"] for entry in index.entries}
+        for previous in prior.entries:
+            if entries.get(_key(previous)) != previous["sha256"]:
+                raise MeiError(f"禁止删除或同号重发 {_key(previous)}，请保留记录并标记撤回")
+    for entry in index.entries:
+        extract(commit, stage, entry["file"], entry["size"])
+    index.verify()
+    destination = home / "snapshots" / commit
+    destination.parent.mkdir(exist_ok=True)
+    if destination.exists():
+        try:
+            cached = Index.load(destination)
+            if cached.digest != index.digest:
+                raise MeiError("已缓存的快照与 Git 内容不一致")
+            cached.verify()
+        except MeiError:
+            destination.rename(tmp / "damaged")
+    if not destination.exists():
+        stage.rename(destination)
+    source.update(commit=commit, sha256=index.digest)
+
+
+def configure(
+    action: str, name: str | None = None, path: Path | None = None, branch: str = "unstable"
+) -> dict:
+    home = _home()
+    if action == "list":
+        return _read(home)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = home / "sources.lock"
+    try:
+        lock.mkdir()
+    except FileExistsError as exc:
+        raise MeiError(f"软件源正在变更，检查锁目录 {lock}") from exc
+    try:
+        with tempfile.TemporaryDirectory(dir=home) as temp:
+            tmp = Path(temp)
+            data = _read(home)
+            sources = data["sources"]
+            if action == "sync" and name is None:
+                name = data["active"]
+            if action == "add":
+                if not name or not _NAME.fullmatch(name) or not _NAME.fullmatch(branch):
+                    raise MeiError("无效的软件源名称或分支")
+                _git(tmp, "check-ref-format", "refs/heads/" + branch)
+                if name in sources:
+                    raise MeiError(f"软件源已存在 {name}")
+                if not path or not path.expanduser().is_dir():
+                    raise MeiError("需要本地 Git 仓库目录")
+                source = path.expanduser().resolve()
+                if not ((source / ".git").exists() or (source / "HEAD").is_file()):
+                    raise MeiError(f"需要本地 Git 仓库 {source}")
+                sources[name] = dict(path=str(source), branch=branch, commit=None, sha256=None)
+                if data["active"] is None:
+                    data["active"] = name
+            elif name not in sources:
+                raise MeiError(f"请先用 mei source add 配置软件源 {name or ''}")
+            elif action == "use":
+                data["active"] = name
+            elif action == "remove":
+                del sources[name]
+                if name == data["active"]:
+                    data["active"] = None
+            elif action == "sync":
+                _sync(home, sources[name], tmp)
+            else:
+                raise MeiError("未知的软件源操作")
+            pending = tmp / "sources.json"
+            pending.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            )
+            pending.replace(home / "sources.json")
+            return data
+    finally:
+        lock.rmdir()
