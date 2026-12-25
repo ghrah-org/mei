@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ghrah.invalid/packaging-v3.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "schema", "targets", "packages"],
+  "properties": {
+    "kind": {"const": "packaging"},
+    "schema": {"type": "integer", "const": 3},
+    "targets": {"$ref": "#/$defs/targets"},
+    "sources": {
+      "type": "object", "propertyNames": {"$ref": "#/$defs/id", "not": {"const": "recipe"}},
+      "additionalProperties": {"$ref": "#/$defs/source"}
+    },
+    "build": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "tools": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"}}
+      }
+    },
+    "actions": {
+      "type": "object", "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {"$ref": "#/$defs/action"}
+    },
+    "stage": {"type": "array", "items": {"$ref": "#/$defs/stage"}},
+    "packages": {
+      "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {"$ref": "#/$defs/package"}
+    }
+  },
+  "$defs": {
+    "id": {"$ref": "package-contracts-v1.json#/$defs/id"},
+    "text": {"$ref": "package-contracts-v1.json#/$defs/text"},
+    "strings": {"type": "array", "uniqueItems": true, "minItems": 1, "items": {"$ref": "#/$defs/text"}},
+    "targets": {"$ref": "#/$defs/strings"},
+    "source": {
+      "type": "object", "additionalProperties": false, "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["local", "git"]},
+        "path": {"$ref": "#/$defs/text"},
+        "include": {"$ref": "#/$defs/strings"},
+        "url": {"$ref": "#/$defs/text"},
+        "commit": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}
+      },
+      "if": {"properties": {"kind": {"const": "local"}}},
+      "then": {"required": ["path"], "properties": {"url": false, "commit": false}},
+      "else": {"required": ["url", "commit"]}
+    },
+    "action": {
+      "type": "object", "additionalProperties": false,
+      "required": ["phase", "cwd", "argv"],
+      "properties": {
+        "phase": {"enum": ["prepare", "build", "check"]},
+        "cwd": {"$ref": "#/$defs/text"},
+        "argv": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[^\\u0000]*$"}},
+        "needs": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "env": {
+          "type": "object", "propertyNames": {"pattern": "^[^=\\u0000]+$"},
+          "additionalProperties": {"type": "string", "pattern": "^[^\\u0000]*$"}
+        },
+        "timeout_seconds": {"type": "integer", "minimum": 1},
+        "targets": {"$ref": "#/$defs/targets"}
+      }
+    },
+    "stage": {
+      "type": "object", "additionalProperties": false, "required": ["from", "to"],
+      "properties": {
+        "from": {"$ref": "#/$defs/text"},
+        "to": {"$ref": "#/$defs/text"},
+        "executable": {"type": "boolean"},
+        "targets": {"$ref": "#/$defs/targets"}
+      }
+    },
+    "file": {
+      "type": "object", "additionalProperties": false, "required": ["path"],
+      "properties": {
+        "path": {"$ref": "#/$defs/text"},
+        "name": {"$ref": "#/$defs/id"},
+        "export": {"$ref": "#/$defs/id"},
+        "format": {"$ref": "#/$defs/id"},
+        "members": {"$ref": "#/$defs/strings"}
+      },
+      "dependentRequired": {"name": ["format"], "export": ["format"]},
+      "not": {"required": ["name", "export"]}
+    },
+    "postinst": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "runner", "timeout_seconds", "writes"],
+      "properties": {
+        "path": {"$ref": "#/$defs/text"},
+        "runner": {"$ref": "package-contracts-v1.json#/$defs/hook/properties/runner"},
+        "timeout_seconds": {"$ref": "package-contracts-v1.json#/$defs/hook/properties/timeout_seconds"},
+        "writes": {"$ref": "package-contracts-v1.json#/$defs/hook/properties/writes"}
+      }
+    },
+    "package": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "revision", "summary", "license", "maintainers", "files"],
+      "properties": {
+        "version": {"$ref": "package-contracts-v1.json#/$defs/version"},
+        "revision": {"$ref": "package-contracts-v1.json#/$defs/revision"},
+        "summary": {"$ref": "#/$defs/text"},
+        "license": {"$ref": "#/$defs/text"},
+        "maintainers": {"$ref": "package-contracts-v1.json#/$defs/package/properties/maintainers"},
+        "description": {"$ref": "#/$defs/text"},
+        "homepage": {"$ref": "#/$defs/text"},
+        "upstream": {"$ref": "#/$defs/text"},
+        "requires": {"$ref": "package-contracts-v1.json#/$defs/package/properties/requires"},
+        "conflicts": {"$ref": "package-contracts-v1.json#/$defs/package/properties/conflicts"},
+        "hooks": {"type": "object", "additionalProperties": false, "properties": {"postinst": {"$ref": "#/$defs/postinst"}}},
+        "files": {"type": "array", "items": {"$ref": "#/$defs/file"}},
+        "targets": {"$ref": "#/$defs/targets"}
+      }
+    }
+  }
+}

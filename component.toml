@@ -1,11 +1,13 @@
 kind = "component"
-schema = 3
+schema = 4
 id = "mei"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 license = "Apache-2.0"
 description = "ghrah 组件开发与系统包管理命令"
 
 [build]
+# 按需运行的命令组件，不依赖系统服务。Python 依赖由发行版锁定。
+depends_on = []
 source_inputs = [
     ".python-version",
     "pyproject.toml",
@@ -13,13 +15,22 @@ source_inputs = [
     "README.md",
     "LICENSES",
     "src",
+    "tools/check_component.py",
 ]
-uv_constraints = "uv-build-constraints.txt"
+
+[tasks.verify-identity]
+phase = "prepare"
+backend.id = "command"
+backend.schema = 1
+backend.options.argv = ["uv", "run", "--no-project", "--python", "3.15", "python", "-IB", "tools/check_component.py"]
 
 [tasks.wheel]
+depends_on = ["verify-identity"]
 phase = "build"
-backend = "uv"
-member = "mei"
+backend.id = "uv"
+backend.schema = 1
+backend.options.member = "mei"
+backend.options.constraints = "uv-build-constraints.txt"
 
 [artifacts.wheel]
 kind = "package"

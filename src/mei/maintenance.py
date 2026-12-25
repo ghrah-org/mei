@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""离线安装的 Python 维护脚本。只允许受信归档在隔离的工作目录中运行。"""
+"""旧 ZIP 实例的 Python 维护脚本。只允许受信归档在隔离的工作目录中运行。"""
 
 import hashlib
 import json
@@ -10,7 +10,6 @@ import sys
 import sysconfig
 import tempfile
 from pathlib import Path
-from zipfile import ZipFile
 
 from mei.errors import MeiError
 
@@ -90,12 +89,18 @@ def _invoke(script: Path, work: Path, hook: dict, context: dict) -> dict:
         return {"changed": receipt["changed"]}
 
 
-def run_hook(slot: Path, hook: dict, context: dict) -> dict:
+def run_hook(slot: Path, hook: dict, context: dict, archive_sha256: str) -> dict:
     """脚本只能看到按文件名提供的服务定义。派生文件通过检查后才进入安装目录。"""
+    from zipfile import ZipFile
+
     with tempfile.TemporaryDirectory(dir=slot.parent) as temp:
         script = Path(temp) / "hook.py"
-        with ZipFile(slot / "package.ghpkg") as archive:
-            content = archive.read(hook["path"])
+        with (slot / "package.ghpkg").open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != archive_sha256:
+                raise MeiError("维护脚本所在的归档摘要变化")
+            stream.seek(0)
+            with ZipFile(stream) as archive:
+                content = archive.read(hook["path"])
         if hashlib.sha256(content).hexdigest() != hook["sha256"]:
             raise MeiError("维护脚本摘要不符")
         script.write_bytes(content)

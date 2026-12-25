@@ -9,17 +9,41 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from mei.entity.resolution import check_closure
 from mei.errors import MeiError
+from mei.native_artifact import target_parts
 from mei.package import _parse, inspect_package
+from mei.package_contract import IDENTITY, project_entry
 from mei.package_metadata import SHA256, _fields, check_identity, check_options
+from mei.package_snapshot import read_index
 
 _HEADER = {"kind": "component-index", "schema": 1, "suite": "unstable"}
+_BINARY = {"kind": "package-index", "schema": 2, "suite": "unstable"}
 _LIMIT = 8 << 20
 
 
 def _key(entry):
+    if "package" not in entry:
+        return tuple(entry[k] for k in IDENTITY)
     meta = entry["package"]
-    return meta["id"], meta["target"], meta["version"], meta["revision"]
+    return meta["id"], "-".join(target_parts(meta["target"])), meta["version"], meta["revision"]
+
+
+def location(entry):
+    return f"pool/{entry['sha256']}.ghpkg"
+
+
+def _projection(result, size, yanked=False):
+    if result.get("payload_verified"):
+        return project_entry(result["package"], result["sha256"], size, yanked=yanked)
+    return {
+        "package": result["package"],
+        "license": result["manifest"].get("license"),
+        "sha256": result["sha256"],
+        "file": location(result),
+        "size": size,
+        "yanked": yanked,
+    }
 
 
 def _validate(entry):
@@ -58,6 +82,7 @@ class Index:
     entries: list[dict]
     digest: str
     commit: str | None = None
+    binary: bool = False
 
     @classmethod
     def load(cls, root: Path):
@@ -67,6 +92,11 @@ class Index:
             raise MeiError(f"需要普通索引文件且不超过 8 MiB {path}")
         raw = path.read_bytes()
         data = _parse(raw, str(path))
+        if isinstance(data, dict) and data.get("kind") == "package-index":
+            current = read_index(raw)
+            if current["suite"] != "unstable":
+                raise MeiError("需要 unstable 软件包索引")
+            return cls(root, current["packages"], hashlib.sha256(raw).hexdigest(), binary=True)
         _fields(data, {*_HEADER, "packages"}, "索引")
         if type(data["schema"]) is not int or any(data[k] != v for k, v in _HEADER.items()):
             raise MeiError("需要 unstable 软件包索引 Schema 1")
@@ -82,7 +112,7 @@ class Index:
         return cls(root, entries, hashlib.sha256(raw).hexdigest())
 
     def archive(self, entry: dict) -> Path:
-        path = self.root / entry["file"]
+        path = self.root / location(entry)
         if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
             raise MeiError(f"索引归档缺失或为链接 {path}")
         if path.stat().st_size != entry["size"]:
@@ -90,17 +120,17 @@ class Index:
         return path
 
     def inspect(self, entry: dict) -> dict:
-        result = inspect_package(self.archive(entry), entry["sha256"])
-        if (
-            result["package"] != entry["package"]
-            or result["manifest"].get("license") != entry["license"]
-        ):
-            raise MeiError(f"索引元数据与归档不符 {entry['file']}")
+        path = self.archive(entry)
+        result = inspect_package(path, entry["sha256"], legacy_only=not self.binary)
+        if entry != _projection(result, path.stat().st_size, entry["yanked"]):
+            raise MeiError(f"索引元数据与归档不符 {location(entry)}")
         return result
 
     def verify(self):
         for entry in self.entries:
             self.inspect(entry)
+        if self.binary:
+            check_closure(self.entries)
 
     def summary(self):
         return {
@@ -110,58 +140,78 @@ class Index:
         }
 
 
-def build_index(root: Path, paths: list[Path]) -> Index:
-    """只追加新身份，完整验证后最后替换 index.json。已有撤回状态原样保留。"""
+def build_index(root: Path, paths: list[Path], *, yank: tuple[str, ...] = ()) -> Index:
+    """只追加新身份。撤回以完整摘要指定，重复发布不恢复已撤回条目。"""
     root = root.expanduser().resolve()
     pool = root / "pool"
     if pool.is_symlink():
         raise MeiError("索引 pool 不能是符号链接")
     pool.mkdir(parents=True, exist_ok=True)
-    index = root / "index.json"
-    previous = Index.load(root).entries if index.exists() or index.is_symlink() else []
-    records = {_key(entry): entry for entry in previous}
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
-        staged = {}
-        for source in paths:
-            result = inspect_package(source)
-            digest = result["sha256"]
-            archive = Path(result["path"])
-            entry = {
-                "package": result["package"],
-                "license": result["manifest"].get("license"),
-                "sha256": digest,
-                "file": f"pool/{digest}.ghpkg",
-                "size": archive.stat().st_size,
-                "yanked": False,
-            }
-            key = _key(entry)
-            if key in records:
-                if records[key]["sha256"] != digest:
-                    raise MeiError(f"禁止同号重发 {key}")
-                continue
-            records[key] = entry
-            destination = root / entry["file"]
-            if not destination.exists():
-                staged[destination] = Path(tmp) / destination.name
-                shutil.copyfile(archive, staged[destination])
-                inspect_package(staged[destination], digest)
+    lock = root / ".publish.lock"
+    try:
+        lock.mkdir()
+    except FileExistsError as exc:
+        raise MeiError(f"软件源正在发布，检查锁目录 {lock}") from exc
+    try:
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            return _publish(root, paths, set(yank), Path(tmp))
+    finally:
+        lock.rmdir()
 
-        entries = [records[key] for key in sorted(records)]
-        raw = (
-            json.dumps(
-                {**_HEADER, "packages": entries}, ensure_ascii=False, indent=2, sort_keys=True
-            )
-            + "\n"
-        ).encode()
-        if len(raw) > _LIMIT:
-            raise MeiError("索引超过 8 MiB")
-        result = Index(root, entries, hashlib.sha256(raw).hexdigest())
-        for entry in entries:
-            if root / entry["file"] not in staged:
-                result.inspect(entry)
-        for destination, blob in staged.items():
-            os.link(blob, destination)
-        pending = Path(tmp) / "index.json"
-        pending.write_bytes(raw)
-        os.replace(pending, index)
-        return result
+
+def _publish(root: Path, paths: list[Path], yank: set[str], tmp: Path) -> Index:
+    index = root / "index.json"
+    previous = Index.load(root) if index.exists() or index.is_symlink() else None
+    records = {_key(e): e for e in previous.entries} if previous else {}
+    binary = previous.binary if previous else None
+    staged = {}
+    for source in paths:
+        result = inspect_package(source)
+        current = bool(result.get("payload_verified"))
+        if binary is not None and current != binary:
+            raise MeiError("禁止混写 package-index 与旧版索引")
+        binary = current
+        archive = Path(result["path"])
+        entry = _projection(result, archive.stat().st_size)
+        key = _key(entry)
+        if key in records:
+            if records[key]["sha256"] != entry["sha256"]:
+                raise MeiError(f"禁止同号重发 {key}")
+            continue
+        records[key] = entry
+        destination = root / location(entry)
+        if not destination.exists() and not destination.is_symlink():
+            blob = tmp / destination.name
+            shutil.copyfile(archive, blob)
+            verified = inspect_package(blob, entry["sha256"])
+            if entry != _projection(verified, blob.stat().st_size):
+                raise MeiError(f"待发布归档与索引不符 {key}")
+            staged[destination] = blob
+
+    entries = [records[key] for key in sorted(records)]
+    for entry in entries:
+        if entry["sha256"] in yank:
+            entry["yanked"] = True
+            yank.remove(entry["sha256"])
+    if yank:
+        raise MeiError(f"撤回摘要不存在 {sorted(yank)}")
+    header = _BINARY if binary else _HEADER
+    raw = (
+        json.dumps(
+            {**header, "packages": entries}, ensure_ascii=False, indent=2, sort_keys=not binary
+        )
+        + "\n"
+    ).encode()
+    pending = tmp / "index.json"
+    pending.write_bytes(raw)
+    result = Index.load(tmp)
+    result.root = root
+    for entry in entries:
+        if root / location(entry) not in staged:
+            result.inspect(entry)
+    if result.binary:
+        check_closure(entries)
+    for destination, blob in staged.items():
+        os.link(blob, destination)
+    os.replace(pending, index)
+    return result

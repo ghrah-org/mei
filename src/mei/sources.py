@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """外部管理端的软件源。显式同步本地 Git，查询和事务只读已经核验的快照。"""
 
+import hashlib
 import json
 import os
 import re
@@ -9,8 +10,9 @@ import tempfile
 from pathlib import Path
 
 from mei.errors import MeiError
-from mei.index import _LIMIT, Index, _key
+from mei.index import _LIMIT, Index, _key, location
 from mei.package_metadata import SHA256
+from mei.package_snapshot import merge_indexes
 
 _NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
 _COMMIT = re.compile("[a-f0-9]{40}|[a-f0-9]{64}")
@@ -66,6 +68,47 @@ def selected_index(explicit: Path | None) -> Index | None:
     if data["active"] is None:
         return None
     return _cached(home, data["sources"][data["active"]])
+
+
+_EMPTY = b'{"kind":"package-index","schema":2,"suite":"unstable","packages":[]}'
+
+
+class PackageSources:
+    """显式合并新格式快照，先查全体身份，再做任何目标过滤。"""
+
+    def __init__(self, indexes: list[Index]):
+        if any(not index.binary for index in indexes):
+            raise MeiError("需要 package-index/2 软件源，禁止混用旧索引")
+        self.indexes = sorted(indexes, key=lambda i: (i.digest, str(i.root)))
+        self.digest, self.by_hash = merge_indexes(
+            [(i.digest, i.entries) for i in self.indexes]
+            or [(hashlib.sha256(_EMPTY).hexdigest(), [])]
+        )
+        self.origins = {}
+        for index in self.indexes:
+            for row in index.entries:
+                self.origins.setdefault(row["sha256"], []).append(index)
+
+    def documents(self):
+        """复读计划绑定的精确索引。纯移除可以使用空索引。"""
+        return [(index.root / "index.json").read_bytes() for index in self.indexes] or [_EMPTY]
+
+    def _origin(self, sha):
+        if sha not in self.by_hash:
+            raise MeiError(f"离线源缺少精确归档 {sha}")
+        row = self.by_hash[sha]
+        for source in self.origins[sha]:
+            if (source.root / location(row)).exists():
+                return source, row
+        raise MeiError(f"离线源缺少归档 {row['id']} {sha}")
+
+    def inspect(self, sha):
+        source, row = self._origin(sha)
+        return source.inspect(row)
+
+    def archive(self, sha):
+        source, row = self._origin(sha)
+        return source.archive(row)
 
 
 def _git(repo: Path, *args: str, output=None) -> str:
@@ -128,12 +171,17 @@ def _sync(home: Path, source: dict, tmp: Path) -> None:
         prior = Index.load(tmp)
         if prior.digest != source["sha256"]:
             raise MeiError("旧提交与软件源记录不符")
-        entries = {_key(entry): entry["sha256"] for entry in index.entries}
+        if prior.binary != index.binary:
+            raise MeiError("禁止替换软件源索引格式")
+        entries = {_key(entry): entry for entry in index.entries}
         for previous in prior.entries:
-            if entries.get(_key(previous)) != previous["sha256"]:
+            current = entries.get(_key(previous))
+            if not current or current["sha256"] != previous["sha256"]:
                 raise MeiError(f"禁止删除或同号重发 {_key(previous)}，请保留记录并标记撤回")
+            if previous["yanked"] and not current["yanked"]:
+                raise MeiError(f"禁止抹去撤回记录 {_key(previous)}")
     for entry in index.entries:
-        extract(commit, stage, entry["file"], entry["size"])
+        extract(commit, stage, location(entry), entry["size"])
     index.verify()
     destination = home / "snapshots" / commit
     destination.parent.mkdir(exist_ok=True)

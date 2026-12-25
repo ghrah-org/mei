@@ -11,12 +11,17 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from mei import package_store
 from mei.component_build import verify_component_artifacts
 from mei.errors import MeiError
 from mei.index import Index
 from mei.maintenance import run_hook
+from mei.native_artifact import target_parts
 from mei.package import inspect_package
 from mei.package_metadata import SHA256
+from mei.package_store import open_snapshot as open_snapshot
+from mei.package_store import operation_status as operation_status
+from mei.package_store import recover as recover
 from mei.simulation import plan_change, read_set
 
 _SCHEMA = (
@@ -38,6 +43,9 @@ _SCHEMA = (
 
 @contextmanager
 def _database(root: Path, write: bool):
+    package_store.check_independent_root(root)
+    if package_store.exists(root):
+        raise MeiError("旧组件操作不能写入新格式安装根")
     db = root / "mei.sqlite3"
     if root.exists() and not root.is_dir():
         raise MeiError(f"离线实例根目录无效 {root}")
@@ -112,6 +120,8 @@ def _load(root: Path, conn):
 
 
 def status(root: Path) -> dict:
+    if package_store.exists(root):
+        return package_store.status(root)
     root = root.expanduser().resolve()
     with _database(root, False) as conn:
         revision, packages, slots = _load(root, conn)
@@ -141,28 +151,61 @@ def _identity(package):
     return meta["id"], meta["version"], str(meta["revision"]), meta["target"]
 
 
-def _preflight(conn, plan, after, trusted):
+def _approved_install(conn, operation, package):
+    """旧库只有成功计划。核对当时整包授权通过的记录，仍须本次重新确认。"""
+    row = conn.execute(
+        "SELECT revision,plan FROM operations WHERE operation=?", (operation,)
+    ).fetchone()
+    if not row:
+        return False
+    try:
+        plan = json.loads(row[1])
+        return (
+            plan["operation"] == operation
+            and plan["revision"] == row[0]
+            and plan["applied"] is True
+            and plan["simulate"] is False
+            and plan["action"] in ("add", "update")
+            and plan["pending_trust"] == {}
+            and any(
+                item["id"] == package.meta["id"] and item["after"] == package.summary()
+                for item in plan["changes"]
+            )
+        )
+    except KeyError, TypeError, ValueError:
+        return False
+
+
+def _preflight(conn, plan, before, after, old_slots, trusted):
     """同一历史身份禁止重发。模拟展示待授权的脚本，写入时必须已获授权。"""
     authorized = {value.lower() for value in trusted}
     if any(not SHA256.fullmatch(value) for value in authorized):
         raise MeiError("--trust-sha256 需要完整的 64 位十六进制归档摘要")
-    plan["pending_trust"] = {}
+    for pending in (plan["pending_trust"], plan["pending_prerm"]):
+        for key in list(pending):
+            if pending[key] in authorized:
+                del pending[key]
+    for key, request in plan["prerm"].items():
+        operation = old_slots[key].parent.name
+        request["operation"] = operation
+        if not _approved_install(conn, operation, before[key]):
+            plan["diagnostics"].append(
+                f"{key} prerm 缺少原授权证据，保留旧包 {before[key].sha256}，原操作 {operation}"
+            )
     for item in plan["changes"]:
         if item["after"] is None:
             continue
         package = after[item["id"]]
-        hooks = package.meta["hooks"]
-        if "postrm" in hooks:
-            plan["diagnostics"].append(f"{item['id']} 需要尚未支持的 postrm，拒绝安装")
-        if hooks and package.sha256 not in authorized:
-            plan["pending_trust"][item["id"]] = package.sha256
         if conn is not None:
             row = conn.execute(
-                "SELECT digest FROM identities "
-                "WHERE id=? AND version=? AND revision=? AND target=?",
-                _identity(package),
-            ).fetchone()
-            if row and row[0] != package.sha256:
+                "SELECT digest,target FROM identities WHERE id=? AND version=? AND revision=?",
+                _identity(package)[:3],
+            )
+            if any(
+                digest != package.sha256
+                and target_parts(target) == target_parts(package.meta["target"])
+                for digest, target in row
+            ):
                 plan["diagnostics"].append(f"{package.label()} 与历史归档摘要不同")
     plan["compatible"] = not plan["diagnostics"]
 
@@ -196,8 +239,18 @@ def _hooks(plan, operation, before, after, old_slots, new_slots):
                 "new": after[key].meta["version"] if key in after else None,
                 "attempt": 1,
             }
-            receipt = run_hook(slots[key], hook, context)
-            receipts.append({**context, "sha256": hook["sha256"], **receipt})
+            archive = packages[key].sha256
+            try:
+                receipt = run_hook(slots[key], hook, context, archive)
+            except MeiError as exc:
+                if phase != "prerm":
+                    raise
+                raise MeiError(
+                    f"{key} prerm 受阻，保留旧包 {archive}，原操作 {slots[key].parent.name}，{exc}"
+                ) from exc
+            receipts.append(
+                {**context, "sha256": hook["sha256"], "archive_sha256": archive, **receipt}
+            )
     return receipts
 
 
@@ -257,22 +310,31 @@ def change(
     trusted=(),
     index: Index | None = None,
 ) -> dict:
+    if index and index.binary:
+        raise MeiError("新格式需要 package-plan 预检，禁止写入旧安装库")
     root = root.expanduser().resolve()
     with _database(root, not simulate) as conn:
-        if not simulate:
-            _recover(root, conn)
         revision, before, old_slots = _load(root, conn)
         plan, after = plan_change(action, before, requests, index=index)
         plan.update(root=str(root), revision=revision, simulate=simulate)
-        _preflight(conn, plan, after, trusted)
+        _preflight(conn, plan, before, after, old_slots, trusted)
         if simulate:
             return plan
         for key in plan["pending_trust"]:
             plan["diagnostics"].append(
                 f"{key} 含维护脚本，需用 --trust-sha256 提供独立确认的归档摘要"
             )
+        for key, sha in plan["pending_prerm"].items():
+            plan["diagnostics"].append(
+                f"{key} prerm 未获本次 --trust-sha256 授权，保留旧包 {sha}，"
+                f"原操作 {plan['prerm'][key]['operation']}"
+            )
         plan["applied"] = False
-        if plan["diagnostics"] or not plan["changes"]:
+        if plan["diagnostics"]:
+            plan["compatible"] = False
+            return plan
+        _recover(root, conn)
+        if not plan["changes"]:
             conn.execute("COMMIT")
             return plan
 

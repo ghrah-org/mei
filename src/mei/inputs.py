@@ -20,7 +20,8 @@ from mei.native_artifact import host_target
 _FINGERPRINT_VERSION = 2
 
 
-def _digest(value: object) -> str:
+def input_digest(value: object) -> str:
+    """对可排序的 JSON 输入计算稳定指纹。"""
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -51,8 +52,7 @@ def _selected_source(component: Component) -> set[Path]:
     root = component.root
     build = component.data["build"]
     files = {component.path}
-    if constraints := build.get("uv_constraints"):
-        files.add(root / constraints)
+    files.update(root / path for path in component.constraints)
     for pattern in build["source_inputs"]:
         relative_path(pattern, f"{component.path}:build.source_inputs")
         matches = list(root.glob(pattern))
@@ -100,7 +100,7 @@ def scope_snapshot(component: Component, root: Path) -> tuple[Component, str]:
     manifest = root / component.path.relative_to(component.root)
     result = load_component(manifest, root=root)
     identities = [_file_identity(root / path.relative_to(component.root), root) for path in files]
-    return result, _digest(identities)
+    return result, input_digest(identities)
 
 
 def artifact_digest(directory: Path, record: dict) -> str:
@@ -121,7 +121,7 @@ def artifact_digest(directory: Path, record: dict) -> str:
             },
             "directories": directories,
         }
-    return _digest({"target": record["target"], "artifacts": results})
+    return input_digest({"target": record["target"], "artifacts": results})
 
 
 def build_environment(component: Component) -> dict[str, str]:
@@ -185,7 +185,7 @@ def build_fingerprint(
             if path not in binaries:
                 binaries[path] = _sha256_file(path)
             tools[name] = binaries[path]
-    return _digest(
+    return input_digest(
         {
             "schema": _FINGERPRINT_VERSION,
             "id": component.data["id"],
@@ -199,7 +199,7 @@ def build_fingerprint(
             "source": source_digest,
             "tools": tools,
             "tasks": records,
-            "environment": _digest(environment),
+            "environment": input_digest(environment),
             "dependencies": dependencies,
         }
     )

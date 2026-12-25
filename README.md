@@ -1,8 +1,14 @@
-# mei（梅花）
+# mei（梅）
 
-mei 是 ghrah 的可选命令行组件，面向组件开发者、智能体和系统维护者。命令按需执行，退出后不保留后台服务。构建机可以独立安装它，固定版本的发行版可以省去它。
+待到山花烂漫时
 
-当前支持创建和接入组件项目、检查组件和服务清单、查询元数据、从固定提交构建单组件，导出和核对动作协议，以及封装、查看和验证单组件 `.ghpkg` 软件包。支持同步本地 Git 软件源、在隔离的离线实例中安装、更新和卸载组件，也可以基于实例的安装数据库模拟变更。项目内部的依赖、编译和测试由原生工具管理。
+`mei` 是 ghrah 的包管理器，面向组件开发者、智能体和系统维护者。命令按需执行，退出后不保留后台服务。在常规发行版中推荐包含以支持组件开发，新增组件，更新组件等维护功能，固定组件组合版本的发行版可以省去它。
+
+该包管理器设计上包含了类似Linux发行版的软件包安装、依赖解析和更新系统等维护功能，也包含了类似Cargo等的项目管理功能。
+
+当前预览版 `0.1.0a2` 以 [打包配方](ghrah/recipe.toml) 声明自身。Schema 3 使用独立验证的归档和本地目录索引。先模拟安装并保存计划，提交后从只读快照装配。搭配 `ghrah-toolchain==0.3.0a1`。运行时实例无需安装工具包。旧组件工程、Git 同步和 ZIP 命令仅保留给历史实例和仍在迁移的消费者。两代索引与安装根必须分开。
+
+配套 wheel 统一设置 `SOURCE_DATE_EPOCH=315532800` 并使用 `uv-build-constraints.txt`。在本仓库执行 `SOURCE_DATE_EPOCH=315532800 uv build --no-sources --wheel --build-constraints uv-build-constraints.txt`。工具链按锁文件校验 wheel 摘要。
 
 ## 在源码目录运行
 
@@ -16,6 +22,12 @@ uv run --locked python -m mei --version
 ```
 
 最后两条命令调用同一个入口。使用项目环境可以避免与宿主机上的同名命令混淆。上述操作无需启动 ghrah 实例或智能体。
+
+## 从打包配方构建多个包
+
+用 `mei recipe plan` 查看配方，`mei recipe build` 从受控来源离线构建并把每个包写入 `archives/`。已备好文件时可以先用 `mei recipe stage` 分包，再用 `mei recipe pack` 封装。带原生动作的构建需要 Linux、bubblewrap 和本地依赖缓存。
+
+新版 `.ghpkg` 使用 ar 和两份独立的 zstd 压缩流。`mei inspect` 和 `mei verify` 可脱离源码完整验包。`mei inspect --control-only` 只读取新版控制信息，载荷仍未校验。详见[配方构建与分包](docs/recipe.md)。新版索引可独立发布、同步、预览并核对精确计划，见[从软件源生成离线计划](docs/package-contracts.md#从软件源生成离线计划)。新版无脚本包可在独立根内[提交安装计划并读取快照](docs/package-contracts.md#提交无脚本安装计划)。Linux x86_64 上可单独[批准新版 postinst](docs/package-contracts.md#批准新版-postinst)。旧 ZIP 实例继续使用原有入口。要验证新版安装，请[保留旧实例并在独立根重建选择](docs/package-contracts.md#保留旧实例并在独立根重建选择)。
 
 ## 新建组件
 
@@ -51,7 +63,7 @@ mei init ./mixed --toolchain pnpm --id demo-web --version 1.2.0 --json
 
 ## 检查和构建组件
 
-[组件清单](component.toml) 使用 [Schema 3](src/mei/schemas/component-v3.json)。也支持 [Schema 2](src/mei/schemas/component-v2.json) 和独立的[服务定义](src/mei/schemas/service-v1.json)。在本仓库可以先离线检查，再从固定 Git 提交构建出一个包含 wheel 和 `manifest.json` 的交付目录。
+[组件清单](component.toml) 使用 [Schema 4](src/mei/schemas/component-v4.json)。也支持 [Schema 3](src/mei/schemas/component-v3.json)、 [Schema 2](src/mei/schemas/component-v2.json) 和独立的[服务定义](src/mei/schemas/service-v2.json)。在本仓库可以先离线检查，再从固定 Git 提交构建出一个包含 wheel 和 `manifest.json` 的交付目录。
 
 ```sh
 uv run --locked mei check --component-manifest component.toml --json
@@ -72,7 +84,7 @@ mei protocol --service-manifest services/demo.toml --scheme item --registry acti
 
 ## 将交付目录封装为系统包
 
-`mei pack` 的输入是 `mei build` 生成的组件 Schema 3 交付目录。沿用上例的输出，可以制作一个没有维护脚本的系统包。
+`mei pack` 的输入是 `mei build` 生成的组件 Schema 4 或 3 交付目录。沿用上例的输出，可以制作一个没有维护脚本的系统包。
 
 ```sh
 mei pack dist/mei-component --out dist/mei.ghpkg
@@ -106,14 +118,14 @@ mei verify dist/counter.ghpkg --sha256 "$EXPECTED_SHA256"
 - 省略 `--out` 时，在当前目录按 `<id>-<version>-<revision>-<target>.ghpkg` 命名。打包前检查交付目录，回读验证成功后才发布文件。同名文件不会被覆盖。相同输入字节与文件权限得到相同的归档。
 - 省略 `--package-manifest` 时，修订号默认为 1，依赖、冲突和脚本均为空。组件身份、平台与授权沿用交付记录。构建依赖不自动成为安装依赖。安装关系支持 `=`、`>`、`>=`、`<`、`<=` 和逗号连接的 SemVer 约束。仅精确版本可附正整数 `revision` 作为修订下限。
 - 脚本路径相对 `package.toml`，限 `scripts/` 下的 Python 文件，超时为正整数秒。`writes = []` 表示只读。`postinst` 可声明 `["staging"]`，`postrm` 可声明 `["derived"]` 表示旧版受管派生物。`preinst` 和 `prerm` 只允许只读。三个命令都不执行脚本。
-- `inspect` 和 `verify` 都验证包结构、交付记录、脚本摘要和载荷，复用当前环境的制品检查规则，包括 wheel 与解释器的兼容性。`inspect` 还展示服务、安装关系和维护脚本。三条命令都支持 `--json`，其中 `data.package` 是包元数据，`data.manifest` 保留交付记录，`data.services` 按制品名列出服务定义。
+- 对旧组件包，`inspect` 和 `verify` 都验证包结构、交付记录、脚本摘要和载荷，复用当前环境的制品检查规则，包括 wheel 与解释器的兼容性。`inspect` 还展示服务、安装关系和维护脚本。三条命令都支持 `--json`，其中 `data.package` 是包元数据，`data.manifest` 保留交付记录，`data.services` 按制品名列出服务定义。
 - `EXPECTED_SHA256` 应来自独立可信渠道。省略 `--sha256` 时只检查内部一致性。通过检查不能证明发布者身份，也不表示依赖已满足或已获安装授权。
 
-`.ghpkg` 使用 ZIP。`metadata/package.json` 描述包，`metadata/manifest.json` 逐字节保留原交付记录，`data/` 保存原交付相对路径下的文件，`scripts/` 只收录声明的脚本。当前仅支持普通文件，不支持符号链接或空目录制品。归档最多包含 16,384 个文件，总展开大小不超过 1 GiB，单份元数据、单个脚本和单个载荷文件分别限制为 8 MiB、1 MiB 和 512 MiB。
+旧组件命令 `mei pack` 生成的 `.ghpkg` 使用 ZIP。`metadata/package.json` 描述包，`metadata/manifest.json` 逐字节保留原交付记录，`data/` 保存原交付相对路径下的文件，`scripts/` 只收录声明的脚本。当前仅支持普通文件，不支持符号链接或空目录制品。归档最多包含 16,384 个文件，总展开大小不超过 1 GiB，单份元数据、单个脚本和单个载荷文件分别限制为 8 MiB、1 MiB 和 512 MiB。
 
 ## 从 unstable 索引按组件名安装
 
-`unstable` 是实验软件源。Git 仓库的根目录包含 `index.json` 和 `pool/`。管理端可以登记多个本地仓库，每次只选一个默认源，避免在不同仓库之间隐式混选包。下面使用一个新的管理目录和一个空实例，假设当前目录下有一份可信的 `ghrah-index` 本地仓库。
+`unstable` 是实验软件源。以下安装示例和原有组件选版规则适用于旧版 `component-index/1`。新版 `package-index/2` 请使用独立目录和[精确计划](docs/package-contracts.md#提交无脚本安装计划)。Git 仓库的根目录包含 `index.json` 和 `pool/`。管理端可以登记多个本地仓库，每次只选一个默认源，避免在不同仓库之间隐式混选包。下面使用一个新的管理目录和一个空实例，假设当前目录下有一份可信的 `ghrah-index` 本地仓库。
 
 ```sh
 unset MEI_INDEX
@@ -168,7 +180,7 @@ mei build --repo ./ghrah-v0.3.0 --ref "commit:$NEW_COMMIT" \
 
 ### 维护静态索引
 
-在发布者的 `unstable` 工作目录中，使用 `mei index build --out . /path/to/packages/*.ghpkg` 初始化或追加归档。相同身份禁止不同内容。撤回时将对应条目的 `yanked` 改为 `true`，保留归档。核验后在同一次 Git 提交中记录索引和归档。多份索引并行写入与仓库签名暂未实现。
+在发布者的 `unstable` 工作目录中，使用 `mei index build --out . /path/to/packages/*.ghpkg` 初始化或追加归档。相同身份禁止不同内容。撤回时执行 `mei index build --out . --yank 整包摘要`，保留归档和历史记录。核验后在同一次 Git 提交中记录索引和归档。同一源只允许一个发布进程。仓库签名暂未实现。
 
 ## 管理离线实例
 
@@ -203,7 +215,9 @@ mei remove ghrah-observer-backend ghrah-service-manager ghrah-kernel
 
 ### 带维护脚本的包
 
-安装或更新含脚本的包时，每份新归档都要通过 `--trust-sha256` 显式授权，可重复传入。授权绑定完整归档，包括以后可能执行的旧包 `prerm`。摘要应从独立可信记录取得。仅对照刚读取的不明归档自身的摘要无法确认其来源。
+安装或更新含脚本的包时，每份新归档都要通过 `--trust-sha256` 显式授权，可重复传入。旧包声明 `prerm` 时，升级或移除还需再次传入旧归档的 `--trust-sha256`。若新包也含脚本，分别确认新旧两个摘要。摘要应从独立可信记录取得。仅对照刚读取的不明归档自身的摘要无法确认其来源。
+
+先用 `-s --json` 查看 `prerm`、`pending_prerm` 和 `pending_trust`。前两项说明待撤下的脚本和本次尚未确认的旧归档，最后一项列出新归档。mei 会核对旧库中的成功安装计划、原归档和脚本。证据缺失、授权未确认或执行失败时，保留旧选择。根据诊断中的旧包摘要和原操作号核对记录，切勿删除旧库或手工清理制品。
 
 本版支持 Linux 上的 Bubblewrap（`bwrap`）隔离执行 Python 3.15 脚本。`preinst` 和 `prerm` 只读，声明了 `staging` 的 `postinst` 可在临时工作目录生成普通文件。工作目录按文件名提供该包的服务定义，脚本从标准输入读取操作上下文，须返回含布尔值 `changed` 的 JSON 对象。执行最长 60 秒，非零退出、超时、回执错误、无法建立隔离都会阻止提交。暂不支持提交后执行的 `postrm`，含该声明的包会被拒绝。
 
@@ -220,7 +234,7 @@ mei remove -s --installed ghrah-kernel --installed ghrah-service-manager ghrah-k
 `add` 与 `update` 接受本地归档或已配置索引中的组件 ID，`remove` 接受一个或多个组件 ID。`add` 不替换已有组件，`update` 只更新基线中的组件。按 SemVer 优先级再按包修订号比较，不允许降级。相同归档重复加入不会产生变更。同一组件的版本优先级及修订号相同而摘要不同会报错。
 
 - 每次检查变更后的全部组件，包括保留的组件。缺少 `requires`、版本或修订不满足、任一方的 `conflicts` 命中、目标与本机不兼容都会阻止变更。不会自动挑选版本或连带移除其他包。
-- 依赖区间要包含相同基础版本的显式预发布条件，才能接受预发布包。例如 `>=0.1.0-alpha.0,<0.2.0` 接受 `0.1.0-alpha.1`。冲突直接按版本比较。SemVer 构建元数据不参与排序。
+- 依赖区间要包含相同基础版本的显式预发布条件，才能接受预发布包。例如 `>=0.1.0-alpha.0,<0.2.0` 接受 `0.1.0-alpha.2`。冲突直接按版本比较。SemVer 构建元数据不参与排序。
 - 另按当前解释器检查 wheel 和组合内的 Python 依赖，未提供的外部 Python 依赖会列为待发行版核对。通过模拟只说明已检查的组合关系成立。第三方依赖装配、服务绑定、热更新与重启条件仍需另行验证。
 - `--json` 输出 `scope = "simulation"`。`data.changes` 含拟变更包的前后版本、修订、摘要、服务和钩子，`data.unchanged` 列出保留的包。即使组合检查失败，也保留可计算的变更清单。调用者应同时检查退出码、`data.compatible`、`diagnostics` 和 `data.pending_python_requirements`。无效输入或操作无法组成提案时 `data` 为空。
 
@@ -235,6 +249,31 @@ uv build --wheel --build-constraints uv-build-constraints.txt
 ```
 
 `uv build` 生成的 Python wheel 位于 `dist/`，供 Python 环境安装。
+
+## 作为 v0.3.0 的可选命令组件交付
+
+旧格式的[组件清单](component.toml) 用于兼容现有工程，遵循[组件声明规范](docs/component-manifest.md)。组件与命令名均为 `mei`。组件独立版本采用 SemVer，Python 包采用 PEP 440，例如 `0.1.0-alpha.2` 对应 `0.1.0a2`。构建先执行 `verify-identity`，核对名称、版本、许可和命令入口，再由 uv 生成唯一的 `wheel` 制品。它没有前置组件、服务定义、绑定、开机项或默认写权限。
+
+发行方可在 Schema 4 发行版中选入固定提交。下面从受信本地仓生成 TOML 片段，先确认 HEAD 包含要交付的全部文件。共享发行版应使用所有构建机都能读取的仓库 URL。
+
+```sh
+printf '[components.mei]\nmanifest = "component.toml"\ngit = { url = "%s", commit = "%s" }\n' \
+  "$(uv run --locked python -c 'from pathlib import Path; print(Path.cwd().as_uri())')" \
+  "$(git rev-parse HEAD)"
+```
+
+发行方在自己的 `pyproject.toml` 中维护 `component-mei` 依赖组和 `uv.lock`，与本仓运行依赖核对。v0.3.0 的集成分支已提供该组。Toolchain 构建选入本组件的发行版时才导出这组依赖。离线检查如显示外仓待解析，需在完成构建后检查 `build-receipt.json` 的 `components.mei.producer_commit` 和 `runtime-plan.json` 的 `wheels.mei`。安装后用该代解释器执行 `python -I -m mei --version`。去掉外仓引用重新构建即可省略命令，服务与开机集合无需改变。
+
+交付命令不会接管运行中的实例。对离线目录执行 `mei add` 只提交该目录内的包选择。切换运行代仍需 Toolchain 装配、安装和预检。不要把 `MEI_ROOT` 指向 Toolchain 的安装目录。
+
+### 代码职责
+
+| 入口或模块 | 职责 |
+| --- | --- |
+| `mei.cli`、`mei.adapters` | 独立入口和 Toolchain 共用组件命令的参数与执行逻辑。只有独立入口挂载软件源、索引和离线实例命令。终端适配器处理环境变量与输出。 |
+| `mei.application.offline` | `query_status` 查询指定实例，`preview` 接受显式基线或只读实例，`apply` 要求明确的实例根目录。 |
+| `mei.entity.selection`、`mei.simulation` | 前者判断版本、依赖、冲突与组合兼容性，后者核验候选并计算变更。Toolchain 重新装配时复用 `validate_selection`。 |
+| `mei.installation` | 在 SQLite 写事务内读取最新基线、重新规划并提交选择，管理制品与维护脚本回执。 |
 
 ## 与 ghrah Toolchain 配合
 

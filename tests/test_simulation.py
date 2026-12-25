@@ -8,6 +8,8 @@ import pytest
 
 from mei import simulation
 from mei.cli import main
+from mei.entity import selection
+from mei.entity.resolution import Candidates, ResolutionError
 
 
 def run(capsys, *args, ok=True):
@@ -128,7 +130,7 @@ conflicts=[{id="kernel",version=">=0.9.0, <1.0.0"}]
 )
 def test_semver(version, expression, matched):
     assert (
-        simulation._matches(
+        selection.matches(
             {"id": "probe", "version": expression},
             {"version": version, "revision": 1},
             conflict=False,
@@ -164,7 +166,7 @@ def test_verify_installed_and_candidate_even_on_remove(make, capsys, monkeypatch
 
 def test_python_constraints_are_distinct_from_component_relationships():
     def provider(name, version, *requirements):
-        return simulation._Package(
+        return selection.Package(
             {},
             "a" * 64,
             [],
@@ -180,11 +182,69 @@ def test_python_constraints_are_distinct_from_component_relationships():
         'test-kernel>8; python_version < "2"',
     )
     base = {"kernel": kernel, "manager": manager}
-    errors, pending = simulation._check_wheels({}, base)
+    errors, pending = selection.check_wheels({}, base)
     assert not errors and pending == ["manager → other>=3"]
-    errors, _ = simulation._check_wheels(base, {"manager": manager})
+    errors, _ = selection.check_wheels(base, {"manager": manager})
     assert "已移除" in errors[0]
-    errors, _ = simulation._check_wheels(base, {**base, "kernel": provider("test-kernel", "1.0.0")})
+    errors, _ = selection.check_wheels(base, {**base, "kernel": provider("test-kernel", "1.0.0")})
     assert "test_kernel" in errors[0]
-    errors, _ = simulation._check_wheels(base, {**base, "another": kernel})
+    errors, _ = selection.check_wheels(base, {**base, "another": kernel})
     assert "重复提供" in errors[0]
+
+
+def candidate(key="demo", version="1.0.0", rev=1, abi="", **kw):
+    target = "linux-x86_64" + abi
+    return (
+        dict(
+            id=key,
+            version=version,
+            revision=rev,
+            sha256=f"{key}-{version}-{rev}-{target}",
+            target=target,
+            requires=[],
+            conflicts=[],
+            yanked=False,
+        )
+        | kw
+    )
+
+
+def test_candidate_order_version_revision_abi_and_installed_preference():
+    generic = candidate()
+    gnu = candidate(abi="-gnu")
+    musl = candidate(abi="-musl")
+    target = gnu["target"]
+    rows = [generic, gnu, musl]
+
+    def best(rows, host=target, old=None):
+        selected, _ = Candidates(rows).solve(
+            {"demo"}, host, installed={"demo": old} if old else {}, updates={"demo"}
+        )
+        return selected["demo"]
+
+    assert best(rows) == gnu
+    assert best(rows, musl["target"]) == musl
+    assert best(rows, generic["target"]) == generic
+    assert best(rows, old=generic) == generic
+    assert best(rows + [candidate(rev=2)]) == candidate(rev=2)
+    assert best(rows + [candidate(rev=5), candidate(version="1.0.1")]) == candidate(version="1.0.1")
+    assert best(rows, old=candidate(rev=6)) == candidate(rev=6)
+
+
+def test_backtrack_prerelease_conflict_floor_and_cycles():
+    app = candidate("app", requires=[dict(id="demo", version="=1.0.0-beta.2", revision=3)])
+    beta = candidate(version="1.0.0-beta.2", rev=3)
+    cycle = candidate(version="1.0.0-beta.2", rev=4, requires=[dict(id="app", version="=1.0.0")])
+    conflict = candidate(
+        version="1.0.0-beta.2", rev=5, conflicts=[dict(id="app", version=">=1.0.0")]
+    )
+    low = candidate(version="1.0.0-beta.2", rev=2)
+    rows = [low, cycle, conflict, app]
+    with pytest.raises(ResolutionError, match="成环") as failure:
+        Candidates(rows).solve({"app"}, "linux-x86_64")
+    assert any("conflicts" in e["reason"] for e in failure.value.excluded)
+    assert any("修订 ≥ 3" in e["reason"] for e in failure.value.excluded)
+    for items in (rows + [beta], list(reversed(rows + [beta]))):
+        assert Candidates(items).solve({"app"}, "linux-x86_64")[0]["demo"] == beta
+    assert not selection.matches(dict(id="demo", version="<1.0.0"), beta, conflict=False)
+    assert selection.matches(dict(id="demo", version="<1.0.0"), beta, conflict=True)

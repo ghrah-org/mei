@@ -44,3 +44,51 @@ def run_command(
         )
         raise error(f"命令失败({cp.returncode}): {' '.join(str(c) for c in cmd)}\n{detail}")
     return cp
+
+
+def run_bounded(
+    cmd: list[str], *, env: dict[str, str], timeout: int, label: str, limit: int = 1048576
+) -> str:
+    """合并输出流，超时或超量即终止整个原生进程组。"""
+    import selectors
+    import signal
+    import time
+
+    end = time.monotonic() + timeout
+    with subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    ) as process:
+        output = bytearray()
+        try:
+            with selectors.DefaultSelector() as poll:
+                poll.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = end - time.monotonic()
+                    if remaining <= 0 or not poll.select(remaining):
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                    data = os.read(process.stdout.fileno(), 65536)
+                    if not data:
+                        break
+                    output.extend(data)
+                    if len(output) > limit:
+                        raise BuildError(f"{label} 输出超过 {limit} 字节")
+            code = process.wait(timeout=max(0, end - time.monotonic()))
+            text = output.decode("utf-8", errors="replace")
+            if code:
+                raise BuildError(f"{label} 离线执行失败 ({code})\n{text[-3000:]}")
+            return text
+        except subprocess.TimeoutExpired as exc:
+            raise BuildError(
+                f"{label} 超时 ({timeout}s)\n{output[-2000:].decode(errors='replace')}"
+            ) from exc
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass

@@ -164,7 +164,7 @@ def payload_files(record: dict) -> dict[str, dict]:
     )
     _require(
         isinstance(record["tasks"], dict) and record["providers"] == {},
-        "组件 Schema 3 需要任务记录且 providers 必须为空",
+        "组件 Schema 3 或 4 需要任务记录且 providers 必须为空",
     )
     for name, task in record["tasks"].items():
         _fields(task, {"executed_as", "tools"}, f"tasks.{name}")
@@ -218,6 +218,6 @@ def payload_files(record: dict) -> dict[str, dict]:
         },
         "component",
         Path("manifest.json"),
-        3,
+        4 if record["component_schema"] == 4 else 3,
     )
     return payload

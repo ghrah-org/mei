@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -245,10 +246,66 @@ print(json.dumps({'changed': True}))
     with pytest.raises(MeiError, match="回执"):
         submit("update", failed)
     assert installation.status(root) == state
-    with sqlite3.connect(root / "mei.sqlite3") as db:
+    with closing(sqlite3.connect(root / "mei.sqlite3")) as db:
         assert (
             json.loads(db.execute("select receipts from operations").fetchone()[0])
             == result["receipts"]
         )
     installation.change(root, "remove", ["hook"], simulate=False)
     assert not slot.exists()
+
+
+def test_package_cli_preview_commit_operation_and_recovery(tmp_path, capsys, monkeypatch):
+    from packaging_samples import BACKEND, WEB
+    from test_package_recovery import sample
+
+    root = tmp_path / "offline new"
+    repo = tmp_path / "repo"
+    monkeypatch.delenv("MEI_ROOT", raising=False)
+    invoke(
+        capsys, "index", "build", "--out", repo, sample(tmp_path, WEB), sample(tmp_path, BACKEND)
+    )
+    args = ["add", WEB, "--root", root, "--root-id", "desktop", "--index", repo]
+    data = invoke(capsys, *args, "-s")["data"]
+    assert not root.exists()
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(data["plan"]))
+    invoke(capsys, *args, "--apply-plan", plan, ok=False)
+    assert not root.exists()
+    result = invoke(capsys, *args, "--apply-plan", plan, "--operation", "op1")["data"]
+    assert result["applied"] and result["revision"] == 1
+    before = snapshot(root)
+    assert (
+        invoke(capsys, "snapshot", "--root", root, "--revision", "1")["data"] == result["snapshot"]
+    )
+    assert (
+        invoke(capsys, "status", "--operation", "op1", "--root", root)["data"]["result"] == result
+    )
+    assert invoke(capsys, "status", "--root", root)["data"]["requests"] == [WEB]
+    assert invoke(capsys, "remove", "-s", BACKEND, "--root", root, ok=False)["diagnostics"]
+    assert snapshot(root) == before
+    assert invoke(capsys, "recover", "--root", root)["data"]["revision"] == 1
+
+
+def test_new_and_legacy_roots_are_isolated(make, tmp_path):
+    from packaging_samples import BACKEND
+    from test_package_recovery import sample
+
+    from mei.application.offline import apply, preview
+    from mei.index import build_index
+
+    old = tmp_path / "legacy"
+    new = tmp_path / "fresh"
+    legacy = str(make("probe"))
+    apply("add", [legacy], root=old)
+    before = snapshot(old)
+    idx = build_index(tmp_path / "packages", [sample(tmp_path, BACKEND)])
+    plan = json.dumps(preview("add", [BACKEND], root=new, index=idx.root)["plan"]).encode()
+    with pytest.raises(MeiError, match="旧安装根"):
+        apply("add", [BACKEND], root=old, index=idx.root, plan=plan, operation="first")
+    assert snapshot(old) == before
+    apply("add", [BACKEND], root=new, index=idx.root, plan=plan, operation="first")
+    before = snapshot(new)
+    with pytest.raises(MeiError):
+        installation.change(new, "add", [legacy], simulate=False)
+    assert snapshot(new) == before

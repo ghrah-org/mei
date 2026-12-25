@@ -29,17 +29,24 @@ class ManifestError(MeiError):
     exit_code = 3
 
 
-def _load(path: Path, *, json_document: bool = False) -> dict[str, Any]:
+def load_document(path: Path, *, json_document: bool = False) -> dict[str, Any]:
+    """读取一个受大小限制的清单。"""
+    return read_document_bytes(path, json_document=json_document)[0]
+
+
+def read_document_bytes(path: Path, *, json_document: bool = False) -> tuple[dict[str, Any], bytes]:
+    """读取受大小限制的清单对象。"""
     try:
         if path.stat().st_size > _MAX_BYTES:
             raise ManifestError(f"{path}: 文件超过 {_MAX_BYTES} 字节")
-        raw = path.read_text(encoding="utf-8")
+        content = path.read_bytes()
+        raw = content.decode("utf-8")
         data = json.loads(raw) if json_document else tomllib.loads(raw)
     except (OSError, ValueError) as exc:
         raise ManifestError(f"{path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ManifestError(f"{path}: 顶层必须是对象")
-    return data
+    return data, content
 
 
 def _within(root: Path, value: str, *, directory: bool = False) -> Path:
@@ -51,15 +58,31 @@ def _within(root: Path, value: str, *, directory: bool = False) -> Path:
     return path
 
 
-def _validate(data: dict[str, Any], kind: str, path: Path, *, version: int) -> None:
+def _validate(
+    data: dict[str, Any], kind: str, path: Path, *, version: int, bound: bool = False
+) -> None:
+    if kind == "service" and version in (1, 2):
+        from mei.service import validate_schema
+
+        validate_schema(data, path)
+        return
     resource = files("mei").joinpath("schemas", f"{kind}-v{version}.json")
     schema = json.loads(resource.read_text(encoding="utf-8"))
+    if bound and kind == "distribution" and version == 4:
+        # 已绑定的包图只复用装配字段规则，来源由 distribution-lock 单独核验。
+        schema["properties"]["components"] = {"type": "object"}
     registry = Registry()
     validator_type = Draft202012Validator
-    if version == {"component": 3, "service": 1, "distribution": 3}.get(kind):
+    if kind == "packaging" and version == 3:
+        validator_type = _TOML_VALIDATOR
+        shared = json.loads(files("mei").joinpath("schemas/package-contracts-v1.json").read_bytes())
+        registry = registry.with_resource(shared["$id"], Resource.from_contents(shared))
+    elif kind in ("component", "distribution") and version in (3, 4):
         validator_type = _TOML_VALIDATOR
         dependencies = ("toml-types-v1.json",)
-        if kind == "component":
+        if version == 4:
+            dependencies += (f"{kind}-v3.json",)
+        elif kind == "component":
             dependencies += ("component-v2.json",)
         for name in dependencies:
             local = json.loads(files("mei").joinpath("schemas", name).read_text())
@@ -84,13 +107,15 @@ def validate_toml(data: dict[str, Any], kind: str, path: Path, version: int) -> 
     _validate(data, kind, path, version=version)
 
 
-def _reference(mapping: dict, key: str, label: str) -> Any:
+def resolve_reference(mapping: dict, key: str, label: str) -> Any:
+    """按名称解析引用，缺失时报告字段位置。"""
     if key not in mapping:
         raise ManifestError(f"{label}: 未定义引用 {key!r}")
     return mapping[key]
 
 
-def _acyclic(graph: dict[str, set[str]], label: str) -> None:
+def check_acyclic(graph: dict[str, set[str]], label: str) -> None:
+    """检查已解析的本地依赖图是否有环。"""
     active: set[str] = set()
     done: set[str] = set()
 
@@ -107,3 +132,8 @@ def _acyclic(graph: dict[str, set[str]], label: str) -> None:
 
     for node in sorted(graph):
         visit(node)
+
+
+_load = load_document
+_reference = resolve_reference
+_acyclic = check_acyclic

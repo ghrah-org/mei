@@ -83,9 +83,9 @@ def _default_id(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
-def _component_version(version: str, toolchain: str) -> str:
+def component_version(version: str, toolchain: str) -> str:
+    """把 Python 预发布版本转换为组件 SemVer，其余原生版本保留原写法。"""
     if toolchain == "uv":
-        # Python 的标准预发布形式和组件清单的 SemVer 写法不同。
         match = re.fullmatch(r"(\d+\.\d+\.\d+)(a|b|rc)(\d+)", version)
         if match:
             tag = {"a": "alpha", "b": "beta", "rc": "rc"}[match[2]]
@@ -118,15 +118,15 @@ def _manifest(
     path = destination / "component.toml"
     header = {
         "kind": "component",
-        "schema": 3,
+        "schema": 4,
         "id": component_id if component_id is not None else _default_id(name),
-        "version": version
-        if version is not None
-        else _component_version(native_version, toolchain),
+        "version": version if version is not None else component_version(native_version, toolchain),
     }
     if license_expression is not None:
         header["license"] = component_license(license_expression, path)
-    task, artifact = _recipe(toolchain, name)
+    recipe, artifact = _recipe(toolchain, name)
+    task = {"backend.id": recipe.pop("backend"), "backend.schema": 1}
+    task.update({f"backend.options.{key}": value for key, value in recipe.items()})
     cwd = destination.relative_to(source_root(path)).as_posix()
     relative_path(cwd, "tasks.package.cwd", allow_dot=True)
     if cwd != ".":
@@ -146,7 +146,7 @@ def _manifest(
         )
     content = "\n".join(lines) + "\n"
     try:
-        validate_toml(tomllib.loads(content), "component", path, 3)
+        validate_toml(tomllib.loads(content), "component", path, 4)
     except ManifestError as exc:
         raise ManifestError(f"{exc}。可用 --id 和 --version 显式设置组件身份") from exc
     return content, {**header, "toolchain": toolchain, "manifest": str(path)}

@@ -56,9 +56,39 @@ def host_target() -> str:
     return f"{platform.system().lower()}-{platform.machine().lower()}"
 
 
-def target_parts(target: str) -> tuple[str, str]:
-    system, _, machine = target.partition("-")
-    return system, _ARCH_ALIASES.get(machine, machine)
+def target_parts(target: str) -> tuple[str, ...]:
+    """拆段后仅归一 CPU，精确身份比较保留 ABI。"""
+    parts = target.split("-")
+    if len(parts) >= 2:
+        parts[1] = _ARCH_ALIASES.get(parts[1], parts[1])
+    return tuple(parts)
+
+
+def execution_target() -> str:
+    """执行环境与构建输出分开。只使用当前进程的证据，不启动探测程序。"""
+    base = "-".join(target_parts(host_target()))
+    if base.startswith("linux-"):
+        try:
+            with Path("/proc/self/exe").open("rb") as stream:
+                abi = _elf(_View(stream, 0, stream.seek(0, 2))).abi
+            if abi in {"gnu", "musl"}:
+                return f"{base}-{abi}"
+        except OSError, ValueError, KeyError, struct.error:
+            pass
+    return base
+
+
+def incompatibility(package: str, target: str) -> str | None:
+    """两段包不限制 ABI。执行环境缺少 ABI 证据时拒绝专用包。"""
+    required, host = target_parts(package), target_parts(target)
+    if required[:2] != host[:2]:
+        return f"平台不兼容 {package} 与 {target}"
+    if len(required) > 2:
+        if len(host) == 2:
+            return f"ABI 未知，不能确认 {package}"
+        if required != host:
+            return f"ABI 不兼容 {package} 与 {target}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -326,7 +356,7 @@ def verify_native(path: Path, target: str, kind: str, abi: str | None) -> None:
                 binaries = (_archive(data),)
             else:
                 raise ValueError("无法识别原生二进制格式")
-        system, arch = target_parts(target)
+        system, arch, *suffix = target_parts(target)
         if not any((binary.system, binary.arch) == (system, arch) for binary in binaries):
             actual = ", ".join(f"{binary.system}-{binary.arch}" for binary in binaries)
             raise ValueError(f"声明目标 {target}，实际二进制目标为 {actual or '未知'}")
@@ -334,6 +364,8 @@ def verify_native(path: Path, target: str, kind: str, abi: str | None) -> None:
             raise ValueError(f"二进制制品类型须为 {kind}")
         if system == "linux":
             actual_abi = binaries[0].abi
+            if suffix and suffix != [actual_abi] and actual_abi != "static":
+                raise ValueError(f"目标 {target} 与实际 ABI {actual_abi} 不符")
             if abi != actual_abi or actual_abi is None:
                 raise ValueError(f"声明 Linux ABI {abi}，实际为 {actual_abi or '无法确认'}")
             if abi == "static" and kind == "library" and magic != _AR_MAGIC[:4]:

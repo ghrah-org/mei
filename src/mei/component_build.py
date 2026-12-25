@@ -89,7 +89,7 @@ def _local_program(task: dict, cwd: Path, root: Path | None = None) -> str | Non
 def _task_command(task: dict, output: Path | None = None, program: str | None = None) -> list[str]:
     backend, phase = task["backend"], task["phase"]
     if backend == "command":
-        # Schema 3 仅替换独立的输出目录参数，不经 shell 展开表达式或其他变量。
+        # 隔离构建仅替换独立的输出目录参数，不经 shell 展开表达式或其他变量。
         executable, *args = task["argv"]
         if output is not None:
             args = [str(output) if arg == "${GHRAH_BUILD_OUTPUT}" else arg for arg in args]
@@ -112,7 +112,7 @@ def _task_command(task: dict, output: Path | None = None, program: str | None = 
 
 
 def _execute(component: Component) -> dict:
-    tasks = component.data.get("tasks", {})
+    tasks = component.build_tasks
     completed = {}
     recorded = {}
     recorded_versions = {}
@@ -149,7 +149,7 @@ def prepare_tasks(
     component: Component, *, environment: dict | None = None
 ) -> tuple[dict, dict, dict]:
     """解析并预检组件的程序与工具版本。"""
-    tasks = component.data.get("tasks", {})
+    tasks = component.build_tasks
     cwds = {
         name: _within(component.root, tasks[name].get("cwd", "."), directory=True)
         for name in component.order
@@ -179,7 +179,7 @@ def _execute_isolated(
     environment: dict,
     python: str | None,
 ) -> dict:
-    tasks = component.data.get("tasks", {})
+    tasks = component.build_tasks
     cwds, programs, records = prepared
     for name, cwd in cwds.items():
         task = tasks[name]
@@ -187,7 +187,7 @@ def _execute_isolated(
         try:
             output.mkdir(parents=True)
             command = _task_command(task, output, programs[name])
-            constraints = component.data.get("build", {}).get("uv_constraints")
+            constraints = task.get("constraints")
             if task["backend"] == "uv":
                 interpreter = python
                 if constraints and task["phase"] == "build":
@@ -271,7 +271,7 @@ def _wheel_version(path: Path) -> str:
 
 def _collect(component: Component, out: Path, target: str, outputs: Path | None) -> dict:
     artifacts = {}
-    portable = component.data["schema"] == 3
+    portable = component.data["schema"] in (3, 4)
     destinations: list[PureWindowsPath | Path] = [
         PureWindowsPath("manifest.json") if portable else Path("manifest.json")
     ]
@@ -328,7 +328,9 @@ def _check_service_files(providers: dict, artifacts: dict, out: Path) -> None:
                 raise BuildError(f"providers.{service}.config: 配置制品必须是文件: {config}")
 
 
-def verify_component_artifacts(out: Path, *, wheels: dict | None = None) -> dict:
+def verify_component_artifacts(
+    out: Path, *, wheels: dict | None = None, zip_preview: bool = False
+) -> dict:
     """从交付目录复核内容、路径及制品格式。"""
     out = out.resolve()
     manifest_path = out / "manifest.json"
@@ -343,12 +345,24 @@ def verify_component_artifacts(out: Path, *, wheels: dict | None = None) -> dict
         except ManifestError as exc:
             raise BuildError(str(exc)) from exc
     artifacts = manifest["artifacts"]
-    portable = manifest.get("component_schema") == 3
+    if "component_schema" in manifest and (
+        type(manifest["component_schema"]) is not int or manifest["component_schema"] not in (3, 4)
+    ):
+        raise BuildError("不支持的组件声明版本")
+    portable = "component_schema" in manifest
     declared = {"manifest.json"}
     for name, record in artifacts.items():
         try:
             path = out / relative_path(record["path"], f"artifacts.{name}.path")
-            if _inventory(path, out) != record["files"]:
+            actual = _inventory(path, out)
+            expected = record["files"]
+            if zip_preview and os.name == "nt" and target_parts(manifest["target"])[0] != "windows":
+                # Windows chmod 只映射所有者写位。仅投影旧 ZIP 的临时验包副本。
+                expected = [
+                    {**item, "mode": 0o666 if item["mode"] & stat.S_IWUSR else 0o444}
+                    for item in expected
+                ]
+            if actual != expected:
                 raise BuildError("制品内容与发布记录不一致")
             kind = record["kind"]
             format_name = record.get("format")
@@ -409,8 +423,8 @@ def _build_inputs(
     hashes = {}
     for name, directory in sorted(inputs.items()):
         record = verify_component_artifacts(directory)
-        if record["id"] != name or record.get("component_schema") != 3:
-            raise BuildError(f"build.depends_on.{name}: 需要同名组件 Schema 3 的交付记录")
+        if record["id"] != name or record.get("component_schema") not in (3, 4):
+            raise BuildError(f"build.depends_on.{name}: 需要同名组件 Schema 3 或 4 的交付记录")
         view = stage / "inputs" / name
         shutil.copytree(directory, view, symlinks=True)
         (view / "manifest.json").unlink()
@@ -482,7 +496,7 @@ def build_snapshot(
     """构建调用者独占的源码快照，并验证完整交付目录。"""
     manifest_digest = _sha256_file(component.path)
     target = host_target()
-    outputs = stage / "task-outputs" if component.data["schema"] == 3 else None
+    outputs = stage / "task-outputs" if component.data["schema"] in (3, 4) else None
     dependency_hashes = {}
     if outputs is None:
         tasks = _execute(component)
@@ -514,7 +528,7 @@ def build_snapshot(
         "providers": component.data.get("providers", {}),
     }
     if outputs is not None:
-        manifest["component_schema"] = 3
+        manifest["component_schema"] = component.data["schema"]
         manifest["dependency_manifests"] = dependency_hashes
     (payload / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",

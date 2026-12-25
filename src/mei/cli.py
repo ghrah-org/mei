@@ -2,7 +2,6 @@
 """独立组件命令。宿主 CLI 可复用参数声明与执行入口，无需搜索外部程序。"""
 
 import argparse
-import json
 import logging
 import os
 import subprocess
@@ -11,12 +10,13 @@ from collections.abc import Sequence
 from importlib.metadata import version
 from pathlib import Path
 
+from mei.adapters.console import emit
 from mei.errors import MeiError
 
 PACKAGE_SUFFIX = ".ghpkg"
 
 
-def register_projects(groups) -> None:
+def register_projects(groups: argparse._SubParsersAction) -> None:
     """为独立 CLI 或宿主的组件子命令注册项目入口。"""
     from mei.project import TOOLCHAINS
 
@@ -41,265 +41,7 @@ def register_projects(groups) -> None:
         cmd.set_defaults(func=execute, mei_action=action, mei_scope="component")
 
 
-def _register_sources(groups):
-    source = groups.add_parser("source", help="管理本地 Git 软件源")
-    actions = source.add_subparsers(dest="source_action", required=True)
-    for action, label in (
-        ("add", "登记本地 Git 仓库"),
-        ("list", "列出软件源和同步记录"),
-        ("use", "选择默认软件源"),
-        ("remove", "移除配置，保留缓存"),
-        ("sync", "同步指定源或默认源"),
-    ):
-        group = groups if action == "sync" else actions
-        cmd = group.add_parser(action, help=label)
-        if action != "list":
-            cmd.add_argument("name", nargs="?" if action == "sync" else None)
-        if action == "add":
-            cmd.add_argument("path", type=Path)
-            cmd.add_argument("--branch", default="unstable")
-        cmd.add_argument("--json", action="store_true")
-        cmd.set_defaults(
-            func=execute, mei_scope="source", mei_action="source", source_action=action
-        )
-
-
-def _source(args):
-    from mei.sources import configure
-
-    data = configure(
-        args.source_action,
-        getattr(args, "name", None),
-        getattr(args, "path", None),
-        getattr(args, "branch", "unstable"),
-    )
-    if args.json:
-        print(
-            json.dumps(
-                {"schema": 1, "scope": "source", "data": data, "diagnostics": []},
-                ensure_ascii=False,
-            )
-        )
-    elif not data["sources"]:
-        print("尚未配置软件源")
-    else:
-        for name, source in data["sources"].items():
-            mark = "*" if name == data["active"] else " "
-            commit = source["commit"] or "未同步"
-            print(f"{mark} {name}  {source['path']}  {source['branch']}  {commit}")
-    return 0
-
-
-def _register_index(groups) -> None:
-    cmd = groups.add_parser("index", help="生成、列出或核验本地 unstable 索引")
-    actions = cmd.add_subparsers(dest="index_action", required=True)
-    for action, label in (
-        ("build", "向索引追加已验证的包"),
-        ("list", "列出索引版本"),
-        ("verify", "核验索引及全部归档"),
-    ):
-        sub = actions.add_parser(action, help=label)
-        if action == "build":
-            sub.add_argument("--out", type=Path, required=True, help="索引仓库根目录")
-            sub.add_argument("packages", type=Path, nargs="+")
-        else:
-            sub.add_argument(
-                "--index", type=Path, help="索引目录，依次默认 MEI_INDEX、已同步的软件源"
-            )
-        sub.add_argument("--json", action="store_true")
-        sub.set_defaults(func=execute, mei_scope="index", mei_action="index")
-
-
-def _index(args: argparse.Namespace) -> int:
-    from mei.index import build_index
-    from mei.sources import selected_index
-
-    if args.index_action == "build":
-        index = build_index(args.out, args.packages)
-    else:
-        index = selected_index(args.index)
-        if not index:
-            raise MeiError("请配置软件源或用 --index 或 MEI_INDEX 指定索引仓库根目录")
-        if args.index_action == "verify":
-            index.verify()
-    if args.json:
-        data = {**index.summary(), "packages": index.entries}
-        print(
-            json.dumps(
-                {"schema": 1, "scope": "index", "data": data, "diagnostics": []}, ensure_ascii=False
-            )
-        )
-    else:
-        print(f"unstable  {len(index.entries)} 份归档  SHA-256 {index.digest}")
-        if args.index_action == "list":
-            for entry in index.entries:
-                label = "{id} {version} 修订 {revision} ({target})".format_map(entry["package"])
-                print(label + (" 已撤回" if entry["yanked"] else ""))
-        else:
-            print("已核验全部归档")
-    return 0
-
-
-def _register_changes(groups) -> None:
-    status = groups.add_parser("status", help="查看离线实例的安装修订与选定软件包")
-    status.add_argument("--root", type=Path, default=argparse.SUPPRESS, help="离线实例根目录")
-    status.add_argument("--json", action="store_true")
-    status.set_defaults(func=execute, mei_action="status", mei_scope="installation")
-    for action, label in (("add", "添加"), ("remove", "移除"), ("update", "更新")):
-        cmd = groups.add_parser(
-            action,
-            help=f"{label}离线实例的系统包",
-            allow_abbrev=False,
-            description=f"{label}离线实例的系统包，使用 --simulate 只读检查。",
-        )
-        cmd.add_argument(
-            "-s",
-            "--simulate",
-            action="store_true",
-            default=argparse.SUPPRESS,
-            help="只读模拟，不执行脚本或修改实例",
-        )
-        cmd.add_argument(
-            "--root", type=Path, default=argparse.SUPPRESS, help="离线实例根目录，默认 MEI_ROOT"
-        )
-        cmd.add_argument(
-            "--trust-sha256",
-            action="append",
-            default=[],
-            metavar="DIGEST",
-            help="允许该受信归档的维护脚本在隔离环境执行，可重复",
-        )
-        cmd.add_argument(
-            "--installed",
-            type=Path,
-            action="append",
-            default=[],
-            metavar="FILE",
-            help="仅用于手工模拟已安装包，可重复，与 --root 互斥",
-        )
-        if action != "remove":
-            cmd.add_argument(
-                "--index", type=Path, help="unstable 索引目录，依次默认 MEI_INDEX、已同步的软件源"
-            )
-        cmd.add_argument(
-            "requests",
-            nargs="*" if action == "update" else "+",
-            metavar="ID" if action == "remove" else "ID或路径",
-            help="要移除的组件 ID"
-            if action == "remove"
-            else "组件 ID 或本地包路径，update 省略时检查全部已安装组件",
-        )
-        cmd.add_argument("--json", action="store_true", help="输出机器可读的变更和诊断")
-        cmd.set_defaults(func=execute, mei_action=action, mei_scope="simulation")
-
-
-def _change(args: argparse.Namespace) -> int:
-    from mei.installation import change, status
-    from mei.simulation import simulate
-
-    root = args.root or os.environ.get("MEI_ROOT")
-    if args.mei_action == "status":
-        if not root:
-            raise MeiError("请用 --root 或 MEI_ROOT 指定离线实例")
-        data = status(Path(root))
-        if args.json:
-            print(
-                json.dumps(
-                    {"schema": 1, "scope": "installation", "data": data, "diagnostics": []},
-                    ensure_ascii=False,
-                )
-            )
-        else:
-            print(f"离线实例 {data['root']}，修订 {data['revision']}")
-            for package in data["installed"]:
-                print("{id} {version} 修订 {revision}  {path}".format_map(package))
-            print(f"已安装 {len(data['installed'])} 个包，保留 {len(data['retained'])} 份历史制品")
-        return 0
-    if args.installed and (args.root or not args.simulate):
-        raise MeiError("--installed 仅用于手工模拟，不能与 --root 或实际写入同时使用")
-    from mei.sources import selected_index
-
-    index = None
-    if args.mei_action in {"add", "update"}:
-        index = selected_index(args.index)
-        if not index and not args.requests:
-            raise MeiError("更新全部组件需要已同步的软件源、--index 或 MEI_INDEX")
-    if args.simulate and (args.installed or not root):
-        result = simulate(args.mei_action, args.installed, args.requests, index=index)
-    else:
-        if not root:
-            raise MeiError("实际变更需要 --root 或 MEI_ROOT 指定离线实例，预览请用 --simulate")
-        if not args.simulate:
-            args.mei_scope = "installation"
-        result = change(
-            Path(root),
-            args.mei_action,
-            args.requests,
-            simulate=args.simulate,
-            trusted=args.trust_sha256,
-            index=index,
-        )
-    errors = result.pop("diagnostics")
-    if args.json:
-        print(
-            json.dumps(
-                {"schema": 1, "scope": args.mei_scope, "data": result, "diagnostics": errors},
-                ensure_ascii=False,
-            )
-        )
-    else:
-        mode = "只读模拟" if args.simulate else "离线变更"
-        print(f"{mode} {args.mei_action} ({result['target']})")
-        if "root" in result:
-            print(f"实例 {result['root']}，修订 {result['revision']}")
-        if "index" in result:
-            print("索引 {suite}  SHA-256 {sha256}".format_map(result["index"]))
-            if commit := result["index"].get("commit"):
-                print(f"Git 提交 {commit}")
-            for name in result["skipped"]:
-                print(f"保留 {name}，没有可用的同版或新版候选")
-        prefix = "已" if result.get("applied") else "拟"
-        label = {"add": "新增", "remove": "移除", "update": "更新"}[args.mei_action]
-        for change in result["changes"]:
-            versions = [
-                "{version} 修订 {revision}".format_map(item)
-                for item in (change["before"], change["after"])
-                if item
-            ]
-            print(f"{prefix}{label} {change['id']} {' → '.join(versions)}")
-            for side, phases in (
-                ("before", ("prerm", "postrm")),
-                ("after", ("preinst", "postinst")),
-            ):
-                item = change[side]
-                if item:
-                    role = "旧包" if side == "before" else "新包"
-                    if item["services"]:
-                        print(f"  {role}服务定义 {', '.join(item['services'])}")
-                    for phase in phases if not result.get("applied") else ():
-                        if phase in item["hooks"]:
-                            print(f"  {role}声明 {phase}（未执行）")
-        print(f"{prefix}变更 {len(result['changes'])} 个包，保留 {len(result['unchanged'])} 个包")
-        for requirement in result["pending_python_requirements"]:
-            print(f"待发行版核对 Python 依赖 {requirement}")
-        if args.simulate:
-            for key in result.get("pending_trust", {}):
-                print(f"{key} 含维护脚本，实际安装需要独立确认的 --trust-sha256")
-        for error in errors:
-            print(f"[阻止] {error}", file=sys.stderr)
-        print("变更检查未通过。" if errors else "包组合检查通过。")
-        if result.get("applied"):
-            for receipt in result["receipts"]:
-                print("{package} 已执行 {phase}".format_map(receipt))
-            print("离线制品已提交，未启动或切换服务。")
-            if "cleanup_pending" in result:
-                print(f"卸载已提交，文件待清理 {result['cleanup_pending']}", file=sys.stderr)
-        else:
-            print("未改变安装选择，未执行维护脚本，未检查运行时激活条件。")
-    return 1 if errors else 0
-
-
-def register_package_commands(groups) -> None:
+def register_package_commands(groups: argparse._SubParsersAction) -> None:
     """向独立入口或宿主注册同一组离线包命令。"""
     for action, help_text in (
         ("pack", "将组件交付目录封装为 .ghpkg"),
@@ -317,10 +59,14 @@ def register_package_commands(groups) -> None:
             )
         else:
             cmd.add_argument("path", type=Path, help=".ghpkg 文件")
+            if action == "inspect":
+                cmd.add_argument(
+                    "--control-only", action="store_true", help="仅预览新版控制区，不校验载荷"
+                )
             if action == "verify":
                 cmd.add_argument("--sha256", help="从可信来源获得的整个归档的 SHA-256")
         cmd.add_argument("--json", action="store_true", help="输出机器可读的结果和诊断")
-        cmd.set_defaults(func=execute, mei_action=action, mei_scope="package")
+        cmd.set_defaults(func=execute, mei_handler=_package, mei_action=action, mei_scope="package")
 
 
 def _package(args: argparse.Namespace) -> int:
@@ -334,29 +80,38 @@ def _package(args: argparse.Namespace) -> int:
             args.out.expanduser() if args.out else None,
         )
     else:
-        result = inspect_package(args.path.expanduser(), getattr(args, "sha256", None))
-    if args.json:
-        print(
-            json.dumps(
-                {"schema": 1, "scope": "package", "data": result, "diagnostics": []},
-                ensure_ascii=False,
-            )
+        result = inspect_package(
+            args.path.expanduser(),
+            getattr(args, "sha256", None),
+            control_only=getattr(args, "control_only", False),
         )
+    if args.json:
+        emit("package", result)
         return 0
     meta = result["package"]
-    manifest = result["manifest"]
     print("{id} {version} 修订 {revision} ({target})".format_map(meta))
     print(f"文件 {result['path']}")
+    if "payload_verified" in result:
+        print(f"许可证 {meta['license']}，载荷文件 {len(result['files'])} 项")
+        if not result["payload_verified"]:
+            print("仅控制区通过，载荷未校验。未验证发布者身份。")
+            return 0
+        for key in result["services"]:
+            print(f"服务 {key}")
+        for key in result["exports"]:
+            print(f"公开制品 {key}")
     print(f"SHA-256 {result['sha256']}")
     if action == "inspect":
-        print(f"许可证 {manifest.get('license', '未声明')}")
-        print(f"源提交 {manifest['commit']}")
-        for key, artifact in manifest["artifacts"].items():
-            print(f"制品 {key} ({artifact.get('format', artifact['kind'])}) {artifact['path']}")
-        for service in result["services"].values():
-            print(f"服务 {service['id']}")
-            for scheme, spec in service["schemes"].items():
-                print(f"  {scheme} ({spec['contract']}) {', '.join(spec['actions'])}")
+        if "manifest" in result:
+            manifest = result["manifest"]
+            print(f"许可证 {manifest.get('license', '未声明')}")
+            print(f"源提交 {manifest['commit']}")
+            for key, artifact in manifest["artifacts"].items():
+                print(f"制品 {key} ({artifact.get('format', artifact['kind'])}) {artifact['path']}")
+            for service in result["services"].values():
+                print(f"服务 {service['id']}")
+                for scheme, spec in service["schemes"].items():
+                    print(f"  {scheme} ({spec['contract']}) {', '.join(spec['actions'])}")
         for field, label in (("requires", "依赖"), ("conflicts", "冲突")):
             for item in meta[field]:
                 revision = f" 修订 ≥ {item['revision']}" if "revision" in item else ""
@@ -382,16 +137,16 @@ def _package(args: argparse.Namespace) -> int:
     return 0
 
 
-def add_manifest_options(parser: argparse.ArgumentParser):
+def add_manifest_options(parser: argparse.ArgumentParser) -> argparse._MutuallyExclusiveGroup:
     """返回互斥组，允许发行工具追加发行版入口。"""
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--component-manifest", type=Path, help="组件清单 Schema 2 或 3")
-    source.add_argument("--service-manifest", type=Path, help="独立服务定义 Schema 1")
+    source.add_argument("--component-manifest", type=Path, help="组件清单 Schema 4（兼容 2、3）")
+    source.add_argument("--service-manifest", type=Path, help="独立服务定义 Schema 2（兼容 1）")
     parser.add_argument("--json", action="store_true")
     return source
 
 
-def add_build_options(build: argparse.ArgumentParser):
+def add_build_options(build: argparse.ArgumentParser) -> argparse._MutuallyExclusiveGroup:
     """声明构建源码和组件交付位置。"""
     build.add_argument("--repo", help="源码仓库路径（优先于环境变量 GHRAH_MONOREPO_ROOT）")
     build.add_argument(
@@ -412,7 +167,7 @@ def add_build_options(build: argparse.ArgumentParser):
     return build_source
 
 
-def register_protocol(groups) -> None:
+def register_protocol(groups: argparse._SubParsersAction) -> None:
     """在宿主给出的命令组下注册协议生成和校验。"""
     cmd = groups.add_parser(
         "protocol",
@@ -467,17 +222,7 @@ def show_manifest(args: argparse.Namespace) -> int:
         manifest = load_distribution(args.distribution_manifest)
         path, data = manifest.path, manifest.metadata()
     if args.json or args.command == "metadata":
-        print(
-            json.dumps(
-                {
-                    "schema": 1,
-                    "scope": scope,
-                    "data": data,
-                    "diagnostics": [],
-                },
-                ensure_ascii=False,
-            )
-        )
+        emit(scope, data)
     else:
         print(f"配置文件检查通过: {path}")
         if scope == "distribution":
@@ -519,17 +264,78 @@ def _build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _register_recipe(groups: argparse._SubParsersAction) -> None:
+    group = groups.add_parser("recipe", help="检查配方、离线构建和分包")
+    actions = group.add_subparsers(dest="recipe_action", required=True)
+    for action, description in (
+        ("plan", "只读检查配方"),
+        ("stage", "暂存并分配本地产物"),
+        ("build", "离线构建、分包并生成归档"),
+        ("pack", "从已分包目录生成归档"),
+    ):
+        cmd = actions.add_parser(action, help=description, allow_abbrev=False)
+        cmd.add_argument("path", type=Path, nargs="?", default=Path("."), help="工程根或配方")
+        if action != "pack":
+            cmd.add_argument("--target", help="多目标工程须显式选择目标")
+        if action != "plan":
+            cmd.add_argument("--out", type=Path, required=True, help="新目录或空目录")
+        if action == "build":
+            cmd.add_argument(
+                "--development", action="store_true", help="包含本地选区改动，标记为开发快照"
+            )
+        if action == "stage":
+            cmd.add_argument("--prebuilt", action="store_true", help="显式使用已备产物，跳过动作")
+        cmd.add_argument("--json", action="store_true")
+        cmd.set_defaults(func=execute, mei_handler=_recipe, mei_scope="recipe")
+
+
+def _recipe(args: argparse.Namespace) -> int:
+    from mei.application.packaging import build_recipe, plan_recipe, stage_static
+    from mei.recipe import load_recipe
+
+    if args.recipe_action == "pack":
+        from mei.application.packaging import pack_recipe
+
+        result = pack_recipe(args.path, args.out)
+        if args.json:
+            emit("recipe", result)
+        else:
+            print(f"已封装并回读 {len(result['archives'])} 个包，输出目录 {result['output']}")
+        return 0
+    recipe = load_recipe(args.path, target=args.target)
+    if args.recipe_action == "plan":
+        result = plan_recipe(recipe)
+    elif args.recipe_action == "build":
+        result = build_recipe(recipe, args.out, development=args.development)
+    else:
+        result = stage_static(recipe, args.out, prebuilt=args.prebuilt)
+    if args.json:
+        emit("recipe", result)
+        return 0
+    print(f"目标 {recipe.target}")
+    if "build" in result:
+        print(f"离线构建 {result['build']['source_mode']}，已执行 {len(recipe.actions)} 个动作")
+    elif recipe.actions:
+        print(f"未执行动作 {', '.join(recipe.actions)}")
+    for name, package in result["packages"].items():
+        if args.recipe_action == "plan":
+            print(f"{name} {package['version']} 修订 {package['revision']}")
+        else:
+            print(f"{name} 分配 {len(package['files'])} 个文件")
+    for item in result["pending_requires"]:
+        print(f"{item['package']} 待核对依赖 {item['requires']['id']}")
+    if "archives" in result:
+        print(f"已封装并回读 {len(result['archives'])} 个包，输出目录 {result['output']}/archives")
+    elif "output" in result:
+        print(f"分包完成，尚未封装归档。输出目录 {result['output']}")
+    return 0
+
+
 def execute(args: argparse.Namespace) -> int:
     """运行一次已解析的命令，统一独立 CLI 和嵌入调用的输出与退出码。"""
     try:
-        if args.mei_action == "source":
-            return _source(args)
-        if args.mei_action == "index":
-            return _index(args)
-        if getattr(args, "mei_scope", None) in {"simulation", "installation"}:
-            return _change(args)
-        if getattr(args, "mei_scope", None) == "package":
-            return _package(args)
+        if handler := getattr(args, "mei_handler", None):
+            return handler(args)
         if args.mei_action in {"new", "init"}:
             from mei.project import initialize
 
@@ -542,12 +348,7 @@ def execute(args: argparse.Namespace) -> int:
                 license_expression=args.license,
             )
             if args.json:
-                print(
-                    json.dumps(
-                        {"schema": 1, "scope": "component", "data": result, "diagnostics": []},
-                        ensure_ascii=False,
-                    )
-                )
+                emit("component", result)
             else:
                 print(
                     f"组件 {result['id']} 已初始化（{result['toolchain']}）: {result['manifest']}"
@@ -562,17 +363,7 @@ def execute(args: argparse.Namespace) -> int:
         return show_manifest(args)
     except (MeiError, OSError, ValueError, subprocess.SubprocessError) as exc:
         if getattr(args, "json", False):
-            print(
-                json.dumps(
-                    {
-                        "schema": 1,
-                        "scope": getattr(args, "mei_scope", None) or manifest_scope(args),
-                        "data": None,
-                        "diagnostics": [str(exc)],
-                    },
-                    ensure_ascii=False,
-                )
-            )
+            emit(getattr(args, "mei_scope", None) or manifest_scope(args), None, [str(exc)])
         else:
             print(f"[错误] {exc}", file=sys.stderr)
         return getattr(exc, "exit_code", 1)
@@ -592,11 +383,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--root", type=Path, help="离线实例根目录，默认 MEI_ROOT")
     groups = parser.add_subparsers(dest="command")
-    _register_changes(groups)
-    _register_sources(groups)
-    _register_index(groups)
+    from mei.adapters.offline import register
+
+    register(groups, execute)
     register_projects(groups)
     register_package_commands(groups)
+    _register_recipe(groups)
     for command in ("check", "metadata"):
         manifest = groups.add_parser(command, help="离线检查或查看组件和服务清单")
         add_manifest_options(manifest)

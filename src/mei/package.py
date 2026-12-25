@@ -48,16 +48,23 @@ def _invalid_number(value):
     raise MeiError(f"JSON 不允许此数值 {value!r}")
 
 
-def _parse(raw: bytes, label: str) -> dict:
+def parse_json(raw: bytes, label: str) -> object:
+    """按原始 UTF-8 字节读取包数据，禁止重复键、浮点数和非常数。"""
     try:
-        value = json.loads(
+        return json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_unique,
             parse_constant=_invalid_number,
             parse_float=_invalid_number,
         )
+    except MeiError as exc:
+        raise MeiError(f"{label}: {exc}") from exc
     except (ValueError, RecursionError) as exc:
         raise MeiError(f"{label} 不是有效的 JSON 对象: {exc}") from exc
+
+
+def _parse(raw: bytes, label: str) -> dict:
+    value = parse_json(raw, label)
     if not isinstance(value, dict):
         raise MeiError(f"{label} 必须是 JSON 对象")
     return value
@@ -102,7 +109,7 @@ def _members(archive: ZipFile) -> set[str]:
     return set(sizes)
 
 
-def _read(archive: ZipFile, root: Path) -> dict:
+def _read(archive: ZipFile, root: Path, *, preview: bool = False) -> dict:
     members = _members(archive)
     raw = archive.read(_RECORD)
     record = _parse(raw, _RECORD)
@@ -126,7 +133,7 @@ def _read(archive: ZipFile, root: Path) -> dict:
             shutil.copyfileobj(source, dest)
         path.chmod(entry["mode"])
     wheels = {}
-    verify_component_artifacts(root, wheels=wheels)
+    verify_component_artifacts(root, wheels=wheels, zip_preview=preview)
     services = {
         key: load_service(root / spec["path"])
         for key, spec in record["artifacts"].items()
@@ -168,7 +175,12 @@ def archive_path(path: Path) -> Path:
 
 
 def inspect_package(
-    path: Path, expected_sha256: str | None = None, *, delivery: Path | None = None
+    path: Path,
+    expected_sha256: str | None = None,
+    *,
+    delivery: Path | None = None,
+    control_only: bool = False,
+    legacy_only: bool = False,
 ) -> dict:
     """核对归档、维护脚本与交付物。安装时可还原到调用者独占的新目录。"""
     requested = path.expanduser()
@@ -180,26 +192,43 @@ def inspect_package(
     with path.open("rb") as stream:
         if os.fstat(stream.fileno()).st_size > _MAX_TOTAL + (32 << 20):
             raise MeiError("归档大小超限")
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if expected_sha256 is not None and digest != expected_sha256.lower():
-            raise MeiError("归档 SHA-256 与预期不符")
+        prefix = stream.read(8)
         stream.seek(0)
-        try:
-            with ZipFile(stream) as archive:
-                if delivery is None:
-                    with tempfile.TemporaryDirectory() as temp:
-                        result = _read(archive, Path(temp))
-                else:
-                    delivery.mkdir()
-                    result = _read(archive, delivery)
-        except (BadZipFile, EOFError, RuntimeError, zlib.error, OverflowError) as exc:
-            raise MeiError(f"无效 .ghpkg 归档: {exc}") from exc
+        if prefix == b"!<arch>\n":
+            if legacy_only or delivery is not None:
+                raise MeiError("旧版索引与安装入口不接收 ghpkg-binary 归档")
+            from mei.binary_archive import inspect_stream
+
+            result = inspect_stream(stream, expected_sha256, control_only=control_only)
+        elif prefix.startswith(b"PK\x03\x04"):
+            if control_only:
+                raise MeiError("旧 ZIP 不支持仅预览控制区")
+            result = _legacy(stream, expected_sha256, delivery)
+        else:
+            raise MeiError("无效 .ghpkg 归档魔数")
     if path != requested and path.name != requested.name + ".ghpkg":
         if result["package"]["id"] != requested.name:
             raise MeiError(f"文件名与包内组件 ID 不一致 {path}")
+    return {**result, "path": str(path)}
+
+
+def _legacy(stream, expected_sha256: str | None, delivery: Path | None) -> dict:
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256.lower():
+        raise MeiError("归档 SHA-256 与预期不符")
+    stream.seek(0)
+    try:
+        with ZipFile(stream) as archive:
+            if delivery is None:
+                with tempfile.TemporaryDirectory() as temp:
+                    result = _read(archive, Path(temp), preview=True)
+            else:
+                delivery.mkdir()
+                result = _read(archive, delivery)
+    except (BadZipFile, EOFError, RuntimeError, zlib.error, OverflowError) as exc:
+        raise MeiError(f"无效 .ghpkg 归档: {exc}") from exc
     return {
         **result,
-        "path": str(path),
         "sha256": digest,
         "digest_matched": expected_sha256 is not None,
         "dependencies_resolved": False,

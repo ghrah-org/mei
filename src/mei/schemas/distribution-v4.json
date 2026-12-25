@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ghrah.invalid/distribution-v4.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "kind": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/kind"},
+    "schema": {"type": "integer", "const": 4},
+    "id": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/id"},
+    "version": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/version"},
+    "description": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/description"},
+    "components": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/components"},
+    "system": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kernel": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/system/properties/kernel"},
+        "names": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/system/properties/names"},
+        "runtime": {"$ref": "#/$defs/bootstrap"}
+      },
+      "required": ["kernel", "runtime"]
+    },
+    "boot": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/boot"},
+    "services": {
+      "type": "object",
+      "propertyNames": {"$ref": "https://schemas.ghrah.invalid/toml-types-v1.json#/$defs/id"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "component": {
+            "$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/services/additionalProperties/properties/component"
+          },
+          "definition": {
+            "$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/services/additionalProperties/properties/definition"
+          },
+          "dependencies": {
+            "$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/services/additionalProperties/properties/dependencies"
+          },
+          "imports": {
+            "$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/services/additionalProperties/properties/imports"
+          },
+          "bindings": {
+            "$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/services/additionalProperties/properties/bindings"
+          },
+          "runtime": {"$ref": "#/$defs/caller"}
+        },
+        "required": ["component", "definition"]
+      }
+    },
+    "templates": {
+      "type": "object",
+      "propertyNames": {"$ref": "https://schemas.ghrah.invalid/toml-types-v1.json#/$defs/id"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "component": {
+            "$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/templates/additionalProperties/properties/component"
+          },
+          "definition": {
+            "$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/templates/additionalProperties/properties/definition"
+          },
+          "dependencies": {
+            "$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/templates/additionalProperties/properties/dependencies"
+          },
+          "imports": {
+            "$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/templates/additionalProperties/properties/imports"
+          },
+          "runtime": {"$ref": "#/$defs/caller"}
+        },
+        "required": ["component", "definition"]
+      }
+    },
+    "settings": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/settings"},
+    "projections": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/projections"},
+    "overrides": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/overrides"},
+    "access": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/access"},
+    "project_agents": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/project_agents"},
+    "integrations": {"$ref": "https://schemas.ghrah.invalid/distribution-v3.json#/properties/integrations"}
+  },
+  "required": ["kind", "schema", "id", "version", "components", "system", "boot"],
+  "$defs": {
+    "bootstrap": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"const": "python"},
+        "schema": {"type": "integer", "const": 1},
+        "options": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "version": {"$ref": "https://schemas.ghrah.invalid/toml-types-v1.json#/$defs/text"},
+            "caller_ipc": {"enum": ["threaded", "nonblocking"]}
+          },
+          "required": ["version"]
+        }
+      },
+      "required": ["id", "schema", "options"]
+    },
+    "caller": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"const": "python"},
+        "schema": {"type": "integer", "const": 1},
+        "options": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"caller_ipc": {"enum": ["threaded", "nonblocking"]}},
+          "required": ["caller_ipc"]
+        }
+      },
+      "required": ["id", "schema", "options"]
+    }
+  }
+}

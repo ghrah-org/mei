@@ -12,7 +12,8 @@ from mei.errors import BuildError
 from mei.process import run_command
 
 
-def _sha256_file(path: Path) -> str:
+def sha256_file(path: Path) -> str:
+    """流式读取文件并返回小写十六进制摘要。"""
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -33,7 +34,7 @@ def normalize_commit(repo: Path, ref: str) -> str:
     return cp.stdout.strip()
 
 
-def _archive_source(repo: Path, sha: str, staging: Path) -> Path:
+def archive_source(repo: Path, sha: str, staging: Path) -> Path:
     """``git archive`` → ``<staging>/src/``（tarfile 解包，不依赖系统 tar）。"""
     src_tar = staging / "src.tar"
     run_command(["git", "-C", str(repo), "archive", "--format=tar", f"--output={src_tar}", sha])
@@ -43,3 +44,7 @@ def _archive_source(repo: Path, sha: str, staging: Path) -> Path:
         tf.extractall(src, filter="data")
     src_tar.unlink()
     return src
+
+
+_archive_source = archive_source
+_sha256_file = sha256_file

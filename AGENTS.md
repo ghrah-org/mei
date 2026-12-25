@@ -1,6 +1,6 @@
 # mei 开发约定
 
-本仓库独立交付 ghrah 的可选命令组件。仓库根目录的 `component.toml` 描述组件，`pyproject.toml` 描述 Python 项目。组件版本使用 SemVer，Python 包版本使用 PEP 440。变更版本或授权时核对两处声明。
+本仓库独立交付 mei。`pyproject.toml` 维护 Python 版本号，`ghrah/recipe.toml` 声明 Schema 3 系统包，`component.toml` 仅供旧链使用。版本、授权和构建约束须同步核对。
 
 ## 职责边界
 

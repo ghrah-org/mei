@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
+from packaging_samples import BACKEND, ROOT, WEB, read
 
 from mei.cli import main
 from mei.errors import MeiError
@@ -182,3 +183,58 @@ writes = ["staging"]
 def test_empty_update_without_index_fails(monkeypatch, capsys):
     monkeypatch.delenv("MEI_INDEX", raising=False)
     assert "--index" in invoke(capsys, "update", "-s", ok=False)
+
+
+def test_package_source_batch_and_atomic_withdrawal(repo, capsys):
+    web, backend = [ROOT / f"{name}.ghpkg" for name in (WEB, BACKEND)]
+    with pytest.raises(MeiError, match=BACKEND):
+        build_index(repo, [web])
+    assert not (repo / "index.json").exists() and not list((repo / "pool").iterdir())
+    data = invoke(capsys, "index", "build", "--out", repo, web, backend)
+    assert data == invoke(capsys, "index", "verify")
+    assert (repo / "index.json").read_bytes() == read("index.json")
+    assert build_index(repo, [backend, web]).digest == data["sha256"]
+    a, b = [item["sha256"] for item in data["packages"]]
+    with pytest.raises(MeiError, match="撤回"):
+        build_index(repo, [], yank=(b,))
+    assert Index.load(repo).digest == data["sha256"]
+    invoke(capsys, "index", "build", "--out", repo, "--yank", a, "--yank", b)
+    assert all(e["yanked"] for e in build_index(repo, [web, backend]).entries)
+    with pytest.raises(MeiError, match="混写"):
+        build_index(repo, [ROOT / "legacy.ghpkg"])
+
+
+@pytest.mark.parametrize("field", ["size", "metadata", "sha256", "link", "alias", "path"])
+def test_package_index_verify_never_trusts_projection(repo, field):
+    idx = build_index(repo, [ROOT / f"{BACKEND}.ghpkg"])
+    path = idx.archive(idx.entries[0])
+    if field == "link":
+        path.symlink_to(path.rename(repo / "blob"))
+    elif field == "sha256":
+        path.write_bytes(bytes(path.stat().st_size))
+    else:
+        update = {
+            "size": {"size": 1},
+            "metadata": {"summary": "新说明"},
+            "alias": {"target": "linux-x64"},
+            "path": {"file": "../other.ghpkg"},
+        }[field]
+        modify(repo, lambda doc: doc["packages"][0].update(update))
+    with pytest.raises(MeiError):
+        Index.load(repo).verify()
+
+
+def test_legacy_index_does_not_split_aliases(make, repo):
+    build_index(repo, [make("alias")])
+
+    def alias(doc):
+        import copy
+
+        row = copy.deepcopy(doc["packages"][0])
+        row["package"]["target"] = "linux-amd64-gnu"
+        doc["packages"][0]["package"]["target"] = "linux-x86_64-gnu"
+        doc["packages"].append(row)
+
+    modify(repo, alias)
+    with pytest.raises(MeiError, match="重复身份"):
+        Index.load(repo)

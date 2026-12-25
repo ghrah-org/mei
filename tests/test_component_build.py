@@ -7,7 +7,6 @@ import json
 import os
 import platform
 import shutil
-import struct
 import subprocess
 import sys
 from base64 import urlsafe_b64encode
@@ -598,18 +597,6 @@ path = "{artifact.name}"
         with pytest.raises(BuildError, match="实际二进制目标"):
             build_component(repo, commit, "component.toml", out)
         assert not out.exists()
-
-
-def test_native_mach_load_command_distinguishes_apple_platforms(tmp_path):
-    path = tmp_path / "probe"
-    header = struct.pack("<8I", 0xFEEDFACF, 0x100000C, 0, 2, 1, 24, 0, 0)
-    for platform_id in (1, 2):
-        path.write_bytes(header + struct.pack("<6I", 0x32, 24, platform_id, 0, 0, 0))
-        if platform_id == 1:
-            verify_native(path, "darwin-aarch64", "executable", None)
-        else:
-            with pytest.raises(BuildError, match="不是 macOS"):
-                verify_native(path, "darwin-arm64", "executable", None)
 
 
 @pytest.mark.parametrize(

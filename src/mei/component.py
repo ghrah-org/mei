@@ -91,8 +91,43 @@ class Component:
     def metadata(self) -> dict[str, Any]:
         return {**self.data, "task_order": list(self.order)}
 
+    @property
+    def build_tasks(self) -> dict[str, dict]:
+        """返回适配后的执行参数，保留原声明供元数据导出与摘要计算。"""
+        return _build_tasks(self.data)
 
-def _task_order(tasks: dict, path: Path, root: Path, *, isolated: bool) -> tuple[str, ...]:
+    @property
+    def constraints(self) -> set[str]:
+        """列出参与源文件选区的全部约束文件。"""
+        if self.data["schema"] == 3:
+            legacy = self.data.get("build", {}).get("uv_constraints")
+            return {legacy} if legacy else set()
+        return {t["constraints"] for t in self.build_tasks.values() if "constraints" in t}
+
+    @property
+    def cacheable(self) -> bool:
+        """所有 uv 构建都必须锁定构建依赖才能复用制品。"""
+        return all(
+            t["backend"] != "uv" or t["phase"] != "build" or "constraints" in t
+            for t in self.build_tasks.values()
+        )
+
+
+def _build_tasks(data: dict) -> dict[str, dict]:
+    result = {}
+    for name, task in data.get("tasks", {}).items():
+        if data["schema"] == 4:
+            backend = task["backend"]
+            result[name] = {**task, "backend": backend["id"], **backend.get("options", {})}
+        else:
+            result[name] = dict(task)
+            legacy = data.get("build", {}).get("uv_constraints")
+            if legacy and task["backend"] == "uv" and task["phase"] == "build":
+                result[name]["constraints"] = legacy
+    return result
+
+
+def _task_order(tasks: dict, path: Path, root: Path, *, schema: int) -> tuple[str, ...]:
     graph: dict[str, list[str]] = {}
     for name, task in sorted(tasks.items()):
         label = f"{path}:tasks.{name}"
@@ -108,21 +143,22 @@ def _task_order(tasks: dict, path: Path, root: Path, *, isolated: bool) -> tuple
                 SpecifierSet(constraint)
             except InvalidSpecifier as exc:
                 raise ManifestError(f"{label}.tools.{tool}: {exc}") from exc
+        options = f"{label}.backend.options" if schema == 4 else label
         if task["backend"] == "command":
             program = task["argv"][0]
             if not program:
-                raise ManifestError(f"{label}.argv: 程序名不能为空")
-            if isolated:
-                relative_path(program, f"{label}.argv.0", allow_parent=True)
+                raise ManifestError(f"{options}.argv: 程序名不能为空")
+            if schema in (3, 4):
+                relative_path(program, f"{options}.argv.0", allow_parent=True)
                 if "/" in program and not (root / cwd / program).resolve().is_relative_to(root):
-                    raise ManifestError(f"{label}.argv.0: 程序路径越界 {program!r}")
+                    raise ManifestError(f"{options}.argv.0: 程序路径越界 {program!r}")
         if task["backend"] != "command" and "member" in task:
             uv = task["backend"] == "uv"
             native = _within(root, str(cwd / ("pyproject.toml" if uv else "package.json")))
             project = _load(native, json_document=not uv)
             metadata = project.get("project", {}) if uv else project
             if not isinstance(metadata, dict) or metadata.get("name") != task["member"]:
-                raise ManifestError(f"{label}.member: 与 {native} 中的原生包名称不一致")
+                raise ManifestError(f"{options}.member: 与 {native} 中的原生包名称不一致")
     try:
         tasks_in_order = tuple(TopologicalSorter(graph).static_order())
     except CycleError as exc:
@@ -179,15 +215,15 @@ def _check_providers(providers: dict, artifacts: dict, path: Path) -> None:
 
 
 def load_component(path: Path, *, root: Path | None = None) -> Component:
-    """读取独立组件的兼容 Schema 2 或带判型的 Schema 3。"""
+    """读取独立组件声明，旧格式按原版规则单独校验。"""
     path = path.expanduser().absolute()
     root = (root or source_root(path)).resolve()
     path = path.resolve()
     if not path.is_relative_to(root):
         raise ManifestError(f"{path}: 组件清单路径越界")
     data = _load(path)
-    if "kind" in data or data.get("schema") == 3:
-        validate_toml(data, "component", path, 3)
+    if "kind" in data or data.get("schema") in (3, 4):
+        validate_toml(data, "component", path, 4 if data.get("schema") == 4 else 3)
         if data["id"] in data.get("build", {}).get("depends_on", []):
             raise ManifestError(f"{path}:build.depends_on: 组件不能依赖自身")
     else:
@@ -198,15 +234,23 @@ def load_component(path: Path, *, root: Path | None = None) -> Component:
             raise ManifestError(f"{path}:version: {exc}") from exc
     if "license" in data:
         data["license"] = component_license(data["license"], path)
-    tasks, artifacts = data.get("tasks", {}), data["artifacts"]
-    isolated = data["schema"] == 3
+    tasks, artifacts = _build_tasks(data), data["artifacts"]
+    isolated = data["schema"] in (3, 4)
     build = data.get("build", {})
     for value in build.get("source_inputs", []):
         relative_path(value, f"{path}:build.source_inputs")
     if constraints := build.get("uv_constraints"):
         relative_path(constraints, f"{path}:build.uv_constraints")
         _within(root, constraints)
-    order = _task_order(tasks, path, root, isolated=isolated)
+    if data["schema"] == 4:
+        for name, task in tasks.items():
+            if constraints := task.get("constraints"):
+                label = f"{path}:tasks.{name}.backend.options.constraints"
+                if not build.get("source_inputs"):
+                    raise ManifestError(f"{label}: 需要 build.source_inputs")
+                relative_path(constraints, label)
+                _within(root, constraints)
+    order = _task_order(tasks, path, root, schema=data["schema"])
     _check_artifacts(artifacts, tasks, path, root, isolated=isolated)
     _check_providers(data.get("providers", {}), artifacts, path)
     return Component(path, root, data, order)

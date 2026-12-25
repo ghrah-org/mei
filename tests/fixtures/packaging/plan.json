@@ -1,0 +1,25 @@
+{
+  "kind": "package-plan",
+  "schema": 1,
+  "root": "desktop",
+  "revision": 0,
+  "source_sha256": "06a37fb6a7b9ec7aa9389e5ebd1616f8094de47f691369e128913031f70bdee5",
+  "target": "linux-x86_64",
+  "requests": [
+    "ghrah-observer"
+  ],
+  "changes": [
+    {
+      "id": "ghrah-observer",
+      "before": null,
+      "after": "641192ed6b6bd99f34a76639ab114e2fea7b88f7f2e3299ac96a92da2b41026e",
+      "postinst": false
+    },
+    {
+      "id": "ghrah-observer-backend",
+      "before": null,
+      "after": "eca31379102edaa00f78f7307ffdd1a0154dc3099f704603b80387db00ba7f3f",
+      "postinst": false
+    }
+  ]
+}

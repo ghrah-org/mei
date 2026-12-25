@@ -67,7 +67,7 @@ def test_init_detects_project_without_running_tools(
     assert set(tmp_path.iterdir()) == {*before, manifest}
     assert all(path.read_bytes() == content for path, content in before.items())
     component = load_component(manifest)
-    assert component.data["schema"] == 3
+    assert component.data["schema"] == 4
     assert component.data["id"] == component_id
     assert component.data["version"] == version
     assert "license" not in component.data
@@ -110,7 +110,9 @@ def test_init_polyglot_uses_explicit_project_and_git_relative_cwd(tmp_path, caps
     assert data["license"] == "MIT OR Apache-2.0"
     assert (data["id"], data["version"]) == ("demo", "2.0.0")
     task = data["tasks"]["package"]
-    assert task["member"] == "MyPython" and task["cwd"] == "projects/My Module"
+    assert (
+        task["backend"]["options"]["member"] == "MyPython" and task["cwd"] == "projects/My Module"
+    )
 
 
 @pytest.mark.parametrize(

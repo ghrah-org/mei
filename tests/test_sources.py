@@ -5,7 +5,9 @@ import json
 import subprocess
 
 import pytest
+from packaging_samples import BACKEND, ROOT, WEB, read
 
+from mei.application.offline import preview
 from mei.cli import main
 from mei.errors import MeiError
 from mei.index import build_index
@@ -110,3 +112,24 @@ def test_select_and_reject_deletion(repo):
     assert len(selected_index(None).entries) == 1
     with pytest.raises(MeiError):
         configure("add", "../escape", repo)
+
+
+def test_package_source_offline_and_yank_evidence(tmp_path):
+    source = tmp_path / "remote"
+    idx = build_index(source, [ROOT / f"{key}.ghpkg" for key in (WEB, BACKEND)])
+    git(source, "init", "-q", "-b", "unstable")
+    commit(source)
+    configure("add", "observer", source)
+    configure("sync")
+    build_index(source, [], yank=(idx.entries[0]["sha256"],))
+    commit(source)
+    old = configure("sync")
+    (source / "index.json").write_bytes(read("index.json"))
+    commit(source)
+    with pytest.raises(MeiError, match="撤回"):
+        configure("sync")
+    assert configure("list") == old
+    source.rename(tmp_path / "unavailable")
+    assert not preview("add", [WEB], target="linux-x86_64")["compatible"]
+    assert preview("add", [BACKEND], target="linux-x86_64")["compatible"]
+    assert not (tmp_path / "system").exists()

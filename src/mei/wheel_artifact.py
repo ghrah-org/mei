@@ -5,6 +5,7 @@ import base64
 import csv
 import hashlib
 import platform
+import re
 import zlib
 from email import policy
 from email.parser import BytesParser
@@ -44,13 +45,28 @@ def _check_record(wheel: ZipFile, members: set[str], record: str) -> None:
         raise ValueError(f"RECORD 缺少文件: {', '.join(sorted(remaining))}")
 
 
-def verify_wheel(path: Path, recorded_version: str | None) -> dict:
+def _matches_target(tag: str, target: str) -> bool:
+    if tag == "any":
+        return True
+    if target == "windows-x86_64":
+        return tag == "win_amd64"
+    if target == "linux-x86_64-gnu":
+        return bool(re.fullmatch(r"manylinux(?:1|2010|2014|_\d+_\d+)_x86_64", tag))
+    if target == "linux-x86_64-musl":
+        return bool(re.fullmatch(r"musllinux_\d+_\d+_x86_64", tag))
+    return False
+
+
+def verify_wheel(path: Path, recorded_version: str | None, *, target: str | None = None) -> dict:
     """检查最终交付文件，保留可移植 wheel 的标签语义。"""
     try:
         name, version, _, tags = parse_wheel_filename(path.name)
         if str(version) != recorded_version:
             raise ValueError("文件名版本与交付记录不一致")
-        if tags.isdisjoint(sys_tags()):
+        if target is not None:
+            if not any(_matches_target(tag.platform, target) for tag in tags):
+                raise ValueError(f"wheel 平台与声明目标 {target} 不符")
+        elif tags.isdisjoint(sys_tags()):
             raise ValueError("wheel 的 Python、ABI 或平台标签与当前目标不兼容")
 
         dist, release, *_ = path.name.split("-")
@@ -92,7 +108,8 @@ def verify_wheel(path: Path, recorded_version: str | None) -> dict:
                 or Version(metadata.get("Version", "")) != version
             ):
                 raise ValueError("METADATA 的包名或版本与文件名不一致")
-            if not SpecifierSet(metadata.get("Requires-Python", "")).contains(
+            requires_python = SpecifierSet(metadata.get("Requires-Python", ""))
+            if target is None and not requires_python.contains(
                 platform.python_version(), prereleases=True
             ):
                 raise ValueError("METADATA 的 Requires-Python 与当前解释器不兼容")

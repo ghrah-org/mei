@@ -14,6 +14,7 @@ from mei.service import (
     check_service_artifacts,
     check_specifier,
     load_service,
+    resolve_entry,
     route_actions,
 )
 from mei.source import RepositorySource
@@ -97,6 +98,25 @@ class Distribution:
             "validation": "static",
         }
 
+    def system_plan(self) -> dict:
+        """按发行版选定的引导运行环境生成计划字段，不修改源码元数据。"""
+        system = dict(self.data["system"])
+        if self.data["schema"] == 4:
+            options = system.pop("runtime")["options"]
+            system["python_version"] = options["version"]
+            if "caller_ipc" in options:
+                system["python_caller_ipc"] = options["caller_ipc"]
+        return system
+
+    def runtime_options(self, name: str) -> dict:
+        """将实例选择的运行选项转换成装配字段。"""
+        instance = self.instances[name]
+        if runtime := instance.get("runtime"):
+            return {"python_caller_ipc": runtime["options"]["caller_ipc"]}
+        if "python_caller_ipc" in instance:
+            return {"python_caller_ipc": instance["python_caller_ipc"]}
+        return {}
+
     def _artifact(
         self, ref: dict, kind: str | None, format_name: str | None, field: str
     ) -> dict | None:
@@ -174,10 +194,11 @@ class Distribution:
                             f"{label}.dependencies.{slot}: 目标 {target!r} 与定义约束不符"
                         )
                 if (
-                    "python_caller_ipc" in instance
-                    and definition["entry"]["type"] != "python-module"
+                    self.runtime_options(name)
+                    and resolve_entry(definition)["type"] != "python-module"
                 ):
-                    raise ManifestError(f"{label}.python_caller_ipc: 仅支持 python-module")
+                    field = "runtime" if "runtime" in instance else "python_caller_ipc"
+                    raise ManifestError(f"{label}.{field}: 仅支持 python-module")
             for binding_id, binding in instance.get("bindings", {}).items():
                 field = f"{label}.bindings.{binding_id}"
                 if definition is not None:
@@ -197,7 +218,7 @@ class Distribution:
                 )
 
     def _check_bootstrap(self) -> None:
-        system = self.data["system"]
+        system = self.system_plan()
         self._artifact(system["kernel"], "package", "wheel", "system.kernel")
         name = "ghrah-service-manager"
         _reference(self.data["components"], name, f"{self.path}:components")
@@ -214,8 +235,9 @@ class Distribution:
             != 1
         ):
             raise ManifestError(f"{self.path}:components.{name}: 须提供唯一引导 wheel")
+        version_field = "runtime.options.version" if self.data["schema"] == 4 else "python_version"
         check_specifier(
-            system.get("python_version", ">=3.15,<3.16"), f"{self.path}:system.python_version"
+            system.get("python_version", ">=3.15,<3.16"), f"{self.path}:system.{version_field}"
         )
         name = system.get("names")
         policy = self.data.get("project_agents")
@@ -232,7 +254,7 @@ class Distribution:
         if name in self.definitions:
             definition = self.definitions[name]
             ns = definition["schemes"].get("ns", {})
-            entry = definition["entry"]
+            entry = resolve_entry(definition)
             if (
                 definition["provider"] != "namespace"
                 or definition["service_kind"] != "namespace"
@@ -534,14 +556,14 @@ class Distribution:
 
 
 def load_distribution(path: Path, *, root: Path | None = None) -> Distribution:
-    """读取发行版 Schema 3，并在不拉取 Git 依赖的条件下校验本地声明。"""
+    """按声明版本读取发行版，在不拉取 Git 依赖的条件下校验本地声明。"""
     path = path.expanduser().absolute()
     root = (root or source_root(path)).resolve()
     path = path.resolve()
     if not path.is_relative_to(root):
         raise ManifestError(f"{path}: 发行版清单路径越界")
     data = _load(path)
-    validate_toml(data, "distribution", path, 3)
+    validate_toml(data, "distribution", path, 4 if data.get("schema") == 4 else 3)
     components = {}
     graph = {}
     for name, source in data["components"].items():
@@ -561,8 +583,8 @@ def load_distribution(path: Path, *, root: Path | None = None) -> Distribution:
         if not component_path.is_relative_to(root):
             raise ManifestError(f"{label}: 组件清单路径越界")
         component = load_component(component_path, root=root)
-        if component.data["schema"] != 3 or component.data["id"] != name:
-            raise ManifestError(f"{label}: {component_path} 必须声明同名组件 Schema 3")
+        if component.data["schema"] not in (3, 4) or component.data["id"] != name:
+            raise ManifestError(f"{label}: {component_path} 必须声明同名组件 Schema 3 或 4")
         components[name] = component
         graph[name] = set(component.data.get("build", {}).get("depends_on", []))
         for dependency in graph[name]:

@@ -1,0 +1,37 @@
+kind = "packaging"
+schema = 3
+targets = ["linux-x86_64"]
+
+[sources.main]
+kind = "local"
+path = "."
+include = [
+    "pyproject.toml", "src/mei/", "README.md", "LICENSES/",
+    "uv-build-constraints.txt",
+]
+
+[build]
+tools = ["uv", "python3.15"]
+
+[actions.wheel]
+phase = "build"
+cwd = "main"
+argv = [
+    "uv", "build", "--offline", "--no-sources", "--no-create-gitignore", "--wheel",
+    "--python", "python3.15", "--build-constraints", "uv-build-constraints.txt",
+    "--out-dir", "wheels", ".",
+]
+
+[[stage]]
+from = "main/wheels/*.whl"
+to = "lib/mei/"
+
+[packages.mei]
+version = "0.1.0-alpha.2"
+revision = 2
+summary = "ghrah 打包与系统包管理命令"
+license = "Apache-2.0"
+maintainers = ["ghrah"]
+files = [
+    { path = "lib/mei/*.whl", name = "wheel", format = "wheel" },
+]
