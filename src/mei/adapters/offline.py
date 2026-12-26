@@ -22,10 +22,13 @@ def register(
 
 
 def _register_sources(groups, execute):
-    source = groups.add_parser("source", help="管理本地 Git 软件源")
+    source = groups.add_parser("source", help="管理本地 Git、目录和签名远程源")
     actions = source.add_subparsers(dest="source_action", required=True)
     for action, label in (
         ("add", "登记本地 Git 仓库"),
+        ("add-directory", "登记可信的本地新版目录源"),
+        ("add-remote", "登记固定发布者公钥的签名渠道"),
+        ("rotate", "以当前公钥摘要确认更换签名公钥"),
         ("list", "列出软件源和同步记录"),
         ("use", "选择默认软件源"),
         ("remove", "移除配置，保留缓存"),
@@ -38,6 +41,40 @@ def _register_sources(groups, execute):
         if action == "add":
             cmd.add_argument("path", type=Path)
             cmd.add_argument("--branch", default="unstable")
+        if action == "add-directory":
+            cmd.add_argument("path", type=Path)
+        if action in ("add-directory", "add-remote"):
+            cmd.add_argument("--target")
+            cmd.add_argument("--channel", default="unstable")
+        if action == "add-remote":
+            cmd.add_argument("url")
+            cmd.add_argument("--publisher", required=True)
+        if action in ("rotate", "add-remote"):
+            cmd.add_argument("--key", type=Path, required=True)
+        if action == "rotate":
+            cmd.add_argument("--previous-key-sha256", required=True)
+        if action == "sync":
+            cmd.add_argument(
+                "--archive",
+                action="append",
+                default=[],
+                metavar="SHA256",
+                help="按完整摘要补齐未撤回的归档，可重复",
+            )
+            cmd.add_argument(
+                "--select",
+                action="append",
+                default=[],
+                metavar="ID",
+                help="只获取所选组件及其依赖，可重复",
+            )
+            cmd.add_argument(
+                "--recover-yanked",
+                action="append",
+                default=[],
+                metavar="SHA256",
+                help="显式取回已撤回的归档，不授权安装",
+            )
         cmd.add_argument("--json", action="store_true")
         cmd.set_defaults(
             func=execute,
@@ -56,6 +93,15 @@ def _source(args: argparse.Namespace) -> int:
         getattr(args, "name", None),
         getattr(args, "path", None),
         getattr(args, "branch", "unstable"),
+        url=getattr(args, "url", None),
+        publisher=getattr(args, "publisher", None),
+        key=getattr(args, "key", None),
+        channel=getattr(args, "channel", "unstable"),
+        target=getattr(args, "target", None),
+        previous=getattr(args, "previous_key_sha256", None),
+        packages=tuple(getattr(args, "select", [])),
+        archives=tuple(getattr(args, "archive", [])),
+        recover=tuple(getattr(args, "recover_yanked", [])),
     )
     if args.json:
         emit("source", data)
@@ -64,20 +110,34 @@ def _source(args: argparse.Namespace) -> int:
     else:
         for name, source in data["sources"].items():
             mark = "*" if name == data["active"] else " "
-            commit = source["commit"] or "未同步"
-            print(f"{mark} {name}  {source['path']}  {source['branch']}  {commit}")
+            commit = source.get("commit") or source["sha256"] or "未同步"
+            branch = source.get("branch") or source["channel"]
+            print(f"{mark} {name}  {source['path']}  {branch}  {commit}")
+            if pin := source.get("key_sha256"):
+                print(f"  发布者 {source['publisher']}  公钥 SHA-256 {pin}")
+            if (
+                args.source_action == "sync"
+                and name == (args.name or data["active"])
+                and (stats := source.get("transfer"))
+            ):
+                print(
+                    f"  复用 {len(stats['cache_hits'])} 份  获取 {len(stats['fetched'])} 份  "
+                    f"网络正文 {stats['network_bytes']} 字节"
+                )
     return 0
 
 
 def _register_index(groups, execute) -> None:
-    cmd = groups.add_parser("index", help="生成、列出或核验本地 unstable 索引")
+    cmd = groups.add_parser("index", help="生成、列出或核验渠道索引")
     actions = cmd.add_subparsers(dest="index_action", required=True)
     for action, label in (
         ("build", "向索引追加已验证的包"),
+        ("release", "核验新版索引并生成待签名的 release.json"),
         ("list", "列出索引版本"),
         ("verify", "核验索引及全部归档"),
     ):
         sub = actions.add_parser(action, help=label)
+        sub.add_argument("--channel", help="指定索引渠道，目录默认 unstable")
         if action == "build":
             sub.add_argument("--out", type=Path, required=True, help="索引仓库根目录")
             sub.add_argument("packages", type=Path, nargs="*")
@@ -88,6 +148,13 @@ def _register_index(groups, execute) -> None:
                 metavar="SHA256",
                 help="保留归档并撤回，可重复",
             )
+        elif action == "release":
+            sub.add_argument("--index", type=Path, required=True)
+            sub.add_argument("--publisher", required=True)
+            sub.add_argument("--target", required=True)
+            sub.add_argument("--serial", type=int, required=True)
+            sub.add_argument("--expires", type=int, required=True, help="有效期截止的 UTC 秒数")
+            sub.add_argument("--out", type=Path, required=True, help="尚不存在的声明文件")
         else:
             sub.add_argument(
                 "--index", type=Path, help="索引目录，依次默认 MEI_INDEX、已同步的软件源"
@@ -102,12 +169,27 @@ def _index(args: argparse.Namespace) -> int:
     from mei.index import build_index
     from mei.sources import selected_index
 
+    if args.index_action == "release":
+        from mei.channel import release_document
+        from mei.index import Index
+
+        index = Index.load(args.index, suite=args.channel or "unstable")
+        raw = release_document(index, args.publisher, args.target, args.serial, args.expires)
+        with args.out.open("xb") as stream:
+            stream.write(raw)
+        if args.json:
+            emit("index", json.loads(raw))
+        else:
+            print(f"待签名声明 {args.out}")
+        return 0
     if args.index_action == "build":
         if not args.packages and not args.yank:
             raise MeiError("需要待发布的包或撤回摘要")
-        index = build_index(args.out, args.packages, yank=tuple(args.yank))
+        index = build_index(
+            args.out, args.packages, yank=tuple(args.yank), suite=args.channel or "unstable"
+        )
     else:
-        index = selected_index(args.index)
+        index = selected_index(args.index, suite=args.channel)
         if not index:
             raise MeiError("请配置软件源或用 --index 或 MEI_INDEX 指定索引仓库根目录")
         if args.index_action == "verify":
@@ -116,7 +198,7 @@ def _index(args: argparse.Namespace) -> int:
         data = {**index.summary(), "packages": index.entries}
         emit("index", data)
     else:
-        print(f"unstable  {len(index.entries)} 份归档  SHA-256 {index.digest}")
+        print(f"{index.suite}  {len(index.entries)} 份归档  SHA-256 {index.digest}")
         if args.index_action == "list":
             for entry in index.entries:
                 label = "{id} {version} 修订 {revision} ({target})".format_map(
@@ -190,6 +272,13 @@ def _register_changes(groups, execute) -> None:
         cmd.add_argument(
             "--snapshot", type=Path, help="只读安装快照，配合 --installed 指定已装归档"
         )
+        cmd.add_argument(
+            "--recover-yanked",
+            action="append",
+            default=[],
+            metavar="SHA256",
+            help="仅允许精确计划恢复指定的已撤回归档",
+        )
         cmd.add_argument("--apply-plan", type=Path, help="按指定计划提交新格式安装选择")
         cmd.add_argument("--operation", help="新格式安装操作号，与 --apply-plan 配合")
         cmd.add_argument(
@@ -251,6 +340,8 @@ def execute_offline(args: argparse.Namespace) -> int:
                 print("{id} {version} 修订 {revision}  {path}".format_map(package))
             print(f"已安装 {len(data['installed'])} 个包，保留 {len(data['retained'])} 份历史制品")
         return 0
+    if args.recover_yanked and not (args.check_plan or args.apply_plan):
+        raise MeiError("恢复撤回归档必须提供精确计划")
     binary = args.snapshot or args.root_id or args.target or args.check_plan or args.also_remove
     if args.apply_plan or args.operation is not None:
         if (
@@ -281,6 +372,7 @@ def execute_offline(args: argparse.Namespace) -> int:
             also_remove=args.also_remove,
             plan=args.apply_plan.read_bytes(),
             operation=args.operation,
+            recover=args.recover_yanked,
             approvals=[Approval(value, time.time() + 300) for value in args.approve_postinst],
         )
         if args.json:
@@ -351,7 +443,12 @@ def _preview(args, *, root=None, snapshot=None):
     )
     if args.check_plan:
         return apply(
-            args.mei_action, args.requests, plan=args.check_plan.read_bytes(), root=root, **options
+            args.mei_action,
+            args.requests,
+            plan=args.check_plan.read_bytes(),
+            root=root,
+            recover=args.recover_yanked,
+            **options,
         )
     return preview(
         args.mei_action,

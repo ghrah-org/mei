@@ -6,7 +6,7 @@
 
 该包管理器设计上包含了类似Linux发行版的软件包安装、依赖解析和更新系统等维护功能，也包含了类似Cargo等的项目管理功能。
 
-当前预览版 `0.1.0a3` 以 [打包配方](ghrah/recipe.toml) 声明自身。Schema 3 使用独立验证的归档和本地目录索引。先模拟安装并保存计划，提交后从只读快照装配。搭配 `ghrah-toolchain==0.3.0a2`。运行时实例无需安装工具包。旧组件工程、Git 同步和 ZIP 命令仅保留给历史实例和仍在迁移的消费者。两代索引与安装根必须分开。
+当前预览版 `0.1.0a4` 以 [打包配方](ghrah/recipe.toml) 声明自身。Schema 3 使用独立验证的归档，支持本地目录与[签名渠道](docs/package-contracts.md#登记和同步签名渠道)。先模拟安装并保存计划，提交后从只读快照装配。发行工具链按各自的锁选择 mei 版本。运行时实例无需安装工具包。旧组件工程、Git 同步和 ZIP 命令仅保留给历史实例和仍在迁移的消费者。两代索引与安装根必须分开。
 
 配套 wheel 统一设置 `SOURCE_DATE_EPOCH=315532800` 并使用 `uv-build-constraints.txt`。在本仓库执行 `SOURCE_DATE_EPOCH=315532800 uv build --no-sources --wheel --build-constraints uv-build-constraints.txt`。工具链按锁文件校验 wheel 摘要。
 
@@ -123,7 +123,7 @@ mei verify dist/counter.ghpkg --sha256 "$EXPECTED_SHA256"
 
 旧组件命令 `mei pack` 生成的 `.ghpkg` 使用 ZIP。`metadata/package.json` 描述包，`metadata/manifest.json` 逐字节保留原交付记录，`data/` 保存原交付相对路径下的文件，`scripts/` 只收录声明的脚本。当前仅支持普通文件，不支持符号链接或空目录制品。归档最多包含 16,384 个文件，总展开大小不超过 1 GiB，单份元数据、单个脚本和单个载荷文件分别限制为 8 MiB、1 MiB 和 512 MiB。
 
-## 从 unstable 索引按组件名安装
+## 从旧版 unstable 索引按组件名安装
 
 `unstable` 是实验软件源。以下安装示例和原有组件选版规则适用于旧版 `component-index/1`。新版 `package-index/2` 请使用独立目录和[精确计划](docs/package-contracts.md#提交无脚本安装计划)。Git 仓库的根目录包含 `index.json` 和 `pool/`。管理端可以登记多个本地仓库，每次只选一个默认源，避免在不同仓库之间隐式混选包。下面使用一个新的管理目录和一个空实例，假设当前目录下有一份可信的 `ghrah-index` 本地仓库。
 
@@ -145,7 +145,7 @@ mei update -s
 `MEI_HOME` 默认为 `~/.local/share/mei`。其中的 `sources.json` 记录软件源路径、分支、提交和索引摘要，`snapshots/` 保存核验过的索引和归档。多个 `MEI_ROOT` 可以共用管理端缓存。固定发行版可由外部的 Toolchain 从实例中装配，目标环境无需安装 mei。
 
 - `mei source add NAME PATH [--branch unstable]` 登记本地 Git 仓库。第一个源自动成为默认源。`mei source use NAME` 切换默认，`mei source remove NAME` 仅移除配置，移除默认源后需要重新指定默认。`mei source list --json` 可查看记录。
-- `mei sync [NAME]` 只同步指定源或默认源。当前仅支持本地路径，读取指定分支的提交，忽略工作树改动。后续提交须为快进，撤回时保留原始条目和归档。完整验证通过后才切换快照。同步失败保留原选择，已同步的源可以离线使用。同步不会安装或更新组件。
+- `mei sync [NAME]` 只同步指定源或默认源。本地 Git 源读取指定分支的提交，忽略工作树改动。后续提交须为快进，撤回时保留原始条目和归档。完整验证通过后才切换快照。同步失败保留原选择，已同步的源可以离线使用。同步不会安装或更新组件。
 - 临时使用工作树时，显式 `--index PATH` 优先于环境变量 `MEI_INDEX`，两者都优先于默认源。直接读取工作树会包括未提交的变更。含维护脚本的包仍需要单独授权。
 - 指定索引后，裸名称始终按组件 ID 查找。用 `./file.ghpkg` 或明确路径选择本地文件。没有配置索引时保留原来的本地短文件名查找方式。
 - `add` 按本机平台、SemVer 和包修订选择最高的未撤回候选，并按约束补齐缺少的依赖。已有组件和显式指定的归档保持固定。选定组合存在冲突时会停止，不会在所有版本之间自动回溯。
@@ -252,7 +252,7 @@ uv build --wheel --build-constraints uv-build-constraints.txt
 
 ## 作为 v0.3.0 的可选命令组件交付
 
-旧格式的[组件清单](component.toml) 用于兼容现有工程，遵循[组件声明规范](docs/component-manifest.md)。组件与命令名均为 `mei`。组件独立版本采用 SemVer，Python 包采用 PEP 440，例如 `0.1.0-alpha.3` 对应 `0.1.0a3`。构建先执行 `verify-identity`，核对名称、版本、许可和命令入口，再由 uv 生成唯一的 `wheel` 制品。它没有前置组件、服务定义、绑定、开机项或默认写权限。
+旧格式的[组件清单](component.toml) 用于兼容现有工程，遵循[组件声明规范](docs/component-manifest.md)。组件与命令名均为 `mei`。组件独立版本采用 SemVer，Python 包采用 PEP 440，例如 `0.1.0-alpha.4` 对应 `0.1.0a4`。构建先执行 `verify-identity`，核对名称、版本、许可和命令入口，再由 uv 生成唯一的 `wheel` 制品。它没有前置组件、服务定义、绑定、开机项或默认写权限。
 
 发行方可在 Schema 4 发行版中选入固定提交。下面从受信本地仓生成 TOML 片段，先确认 HEAD 包含要交付的全部文件。共享发行版应使用所有构建机都能读取的仓库 URL。
 

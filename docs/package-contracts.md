@@ -58,7 +58,66 @@ uv run --locked mei add ghrah-observer --root-id desktop --index "$repo" --targe
 
 **选择与基线。** `--target` 指定执行环境。省略时采用快照目标或探测本机。两段环境只能选两段包，已知 Linux ABI 时还可选择同 ABI 的包。直接请求允许 unstable 预发布版本。普通依赖须显式给出相同主次补丁的预发布界限。先比较 SemVer 和修订，同级保留已装选择，首装优先可用的专用包。`--root-id` 是逻辑标识，无快照默认模拟空根 `preview`。已有选择用 `--snapshot snapshot.json` 与每个已装包的 `--installed 包路径` 提供。更新保留直接请求，移除只处理点名包，仍被依赖时阻止。此处不清理孤立依赖。
 
-**重放和权限。** `--json` 的 `data.plan` 可单独保存为 `--check-plan` 输入。`reasons` 区分直接请求和依赖方，`excluded` 记录排除原因，`pending_trust` 标明需授权的归档。重放不重新择优，源变化或缺包均阻止。设备侧仅可在核对当前源的精确计划时通过 `apply(..., recover=[摘要])` 按整包摘要批准恢复撤回包，结果的 `recovered` 记录包名、摘要和源快照。命令行没有此授权。预检不会执行维护动作、提交安装选择或启动服务。`unconfirmed` 列出仍须在实际装机前确认的条件。
+**重放和权限。** `--json` 的 `data.plan` 可单独保存为 `--check-plan` 输入。`reasons` 区分直接请求和依赖方，`excluded` 记录排除原因，`pending_trust` 标明需授权的归档。重放不重新择优，源变化或缺包均阻止。设备侧仅可在核对当前源的精确计划时通过 `apply(..., recover=[摘要])` 按整包摘要批准恢复撤回包，结果的 `recovered` 记录包名、摘要和源快照。命令行须在精确计划上单独传入 `--recover-yanked SHA256`。预检不会执行维护动作、提交安装选择或启动服务。`unconfirmed` 列出仍须在实际装机前确认的条件。
+
+## 登记和同步签名渠道
+
+新版目录源和远程源都使用 `package-index/2`。下载发生在 `mei sync`。预览、重放和安装只读取已经取得的文件。先设置一个专用的 `MEI_HOME`。显式传入 `--index` 或设置 `MEI_INDEX` 会改用调用者指定的目录。验证签名源时应取消该环境变量，并选择正确的默认源。
+
+### 在设备上固定来源
+
+目录源必须由操作者事先确认可信。远程源需通过独立渠道取得发布者的 OpenSSH Ed25519 公钥。下面两组命令分别演示本地和远程接入。`INDEX` 指向已核验的主版目录，`URL` 是 HTTPS 渠道根地址，`PUBKEY` 是设备上保存的公钥路径。目标是运行实例所在平台，示例使用 Linux x86_64。
+
+```sh
+unset MEI_INDEX
+mei source add-directory local "$INDEX" --target linux-x86_64
+mei sync local --select ghrah --json
+mei source use local
+mei add ghrah --root-id example -s --json
+
+mei source add-remote preview "$URL" --publisher release-team --key "$PUBKEY" \
+  --channel unstable --target linux-x86_64
+mei sync preview --select ghrah --json
+mei source use preview
+mei source list --json
+mei add ghrah --root-id example -s --json
+```
+
+`--select ID` 只请求求解后的包和依赖，可重复指定。省略选择条件时获取该索引内尚未撤回的归档。缓存按整包 SHA-256 复用，每次命中都核对大小、摘要、控制区、载荷和索引投影。签名源只接受单一目标可运行的包。只有 `127.0.0.1` 和 `[::1]` 可以用 HTTP 做本机测试。客户端不接受 URL 凭据、重定向和内容压缩。
+
+`data.sources.<名称>.transfer` 记录请求、排除项、复用和获取的摘要。元数据字节包括渠道声明、签名和索引。归档字节只统计本次读取的源文件。`network_bytes` 是两者实际接收的 HTTP 正文字节之和，不含协议头和 TLS 开销。目录源的网络字节为零。`index verify` 要求全部归档均在场，按需同步后检查选中项应使用预览和精确重放。
+
+### 准备签名文件
+
+在隔离目录中用 `mei index build --out "$INDEX" --channel unstable` 加上选定归档生成本地源。每个渠道独立维护索引和序号。远程目录包含以下文件。
+
+| 相对路径 | 内容 |
+| --- | --- |
+| `release.json` | `kind=mei-channel`、`schema=1`、`channel`、`publisher`、`target`、`serial`、`issued`、`expires`、`index_sha256` |
+| `release.json.sig` | 对声明原始字节的 OpenSSH 签名，命名空间固定为 `mei-package-index-v1` |
+| `index.json` | 整份原始字节的 SHA-256 必须与声明一致，`suite` 对应渠道 |
+| `pool/<sha256>.ghpkg` | 与索引投影和摘要一致的归档 |
+
+在具备发布授权的签名环境中执行以下命令。`SERIAL` 是递增正整数，`EXPIRES` 为截止时刻的 UTC 秒数，`SIGNING_KEY` 指签名环境中的密钥。输出文件须尚不存在。签名与对外发布分开执行。
+
+```sh
+mei index release --index "$INDEX" --publisher release-team --channel unstable \
+  --target linux-x86_64 --serial "$SERIAL" --expires "$EXPIRES" \
+  --out "$INDEX/release.json"
+ssh-keygen -Y sign -f "$SIGNING_KEY" -n mei-package-index-v1 "$INDEX/release.json"
+```
+
+同步需要支持 `ssh-keygen -Y verify` 的 OpenSSH。设备按固定公钥验证声明，检查 `issued ≤ 当前时间 < expires`，最长有效期 31 天。同序号只接受同一公钥和相同原文。已发布身份只能保留或撤回。禁止删除、同号重发、重写历史投影或取消撤回。候选先写临时区，验收完成后通过原子替换 `sources.json` 切换快照。网络失败保留上一次选择。过期的渠道不能用于新安装和重放，已有实例仍保留原安装代。
+
+更换密钥时，先独立核对新公钥及 `mei source list --json` 列出的旧 `key_sha256`，调用 `mei source rotate preview --previous-key-sha256 "$OLD" --key "$NEW_PUBKEY"`。本机记录更换时间和新旧摘要。使用新公钥时必须递增序号。删除来源会删除该登记的历史，请勿用删除后重建代替换钥。
+
+### 补件、撤回和恢复
+
+精确计划把请求、源摘要、目标和旧选择绑定到同一逻辑根。预览与重放同时核验新组合和保留组合的 `distribution-lock`。最低版本满足而实际成员摘要不符时，预览返回 `compatible=false`，不生成可提交的计划。发行方应一并核对撤回组合和其成员后仍可选的完整版本。
+
+- 缺少归档时，CLI 非零退出。`--json` 的 `data` 含 `code=MISSING_ARCHIVE`、`id`、`sha256`、`source_sha256` 和 `target`。用 `mei sync preview --archive "$SHA"` 补齐指定归档，再以原计划重放。源摘要变化时需要新计划。
+- 已撤回归档只允许按完整摘要恢复。`mei sync preview --recover-yanked "$SHA"` 只取回文件。操作者另行复核当前源的精确计划，在 `--check-plan` 和 `--apply-plan` 时分别传入 `--recover-yanked "$SHA"`。提交仍需独立操作号，维护动作仍须单独授权。回执的 `recovered` 可用于追溯。
+- 在已安装 mei 的验收环境运行 `python -I tools/verify_channel.py --before "$OLD_INDEX" --after "$NEW_INDEX" --out "$OUT" --keep-install`。输入为两份完整的 ghrah 目录源。脚本启动临时回环服务，生成一次性签名密钥，保存两轮计划、回执、缺件和撤回材料。结束后密钥和临时客户端配置销毁。可用保留的 `$OUT/install` 离线装配。测试公钥和软件源仅供演练。
 
 ## 保留旧实例并在独立根重建选择
 

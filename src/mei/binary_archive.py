@@ -154,7 +154,11 @@ def inspect_stream(source: BinaryIO, expected: str | None, *, control_only: bool
                 "publisher_verified": False,
             }
             if not control_only:
-                services, exports, _ = _verify(stream, data, meta, table)
+                services, exports, payload = _verify(stream, data, meta, table)
+                for artifact in meta["artifacts"]:
+                    if artifact["format"] == "distribution-lock":
+                        raw = payload[artifact["path"]][0]
+                        result["distribution_lock"] = parse_json(raw, "distribution-lock")
                 result.update(
                     services=services,
                     exports=sorted(exports),

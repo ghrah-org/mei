@@ -13,7 +13,7 @@ from mei.entity.resolution import check_closure
 from mei.errors import MeiError
 from mei.native_artifact import target_parts
 from mei.package import _parse, inspect_package
-from mei.package_contract import IDENTITY, project_entry
+from mei.package_contract import IDENTITY, check_structure, project_entry
 from mei.package_metadata import SHA256, _fields, check_identity, check_options
 from mei.package_snapshot import read_index
 
@@ -83,20 +83,27 @@ class Index:
     digest: str
     commit: str | None = None
     binary: bool = False
+    suite: str = "unstable"
+    provenance: dict | None = None
 
     @classmethod
-    def load(cls, root: Path):
+    def load(cls, root: Path, *, suite: str = "unstable", expected: str | None = None):
         root = root.expanduser().resolve()
         path = root / "index.json"
         if path.is_symlink() or not path.is_file() or path.stat().st_size > _LIMIT:
             raise MeiError(f"需要普通索引文件且不超过 8 MiB {path}")
         raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if expected is not None and expected != digest:
+            raise MeiError("软件源索引摘要与固定记录不符")
         data = _parse(raw, str(path))
         if isinstance(data, dict) and data.get("kind") == "package-index":
             current = read_index(raw)
-            if current["suite"] != "unstable":
-                raise MeiError("需要 unstable 软件包索引")
-            return cls(root, current["packages"], hashlib.sha256(raw).hexdigest(), binary=True)
+            if current["suite"] != suite:
+                raise MeiError(f"渠道不符，需要 {suite} 软件包索引")
+            return cls(root, current["packages"], digest, binary=True, suite=suite)
+        if suite != "unstable":
+            raise MeiError("历史 ZIP 索引仅支持 unstable")
         _fields(data, {*_HEADER, "packages"}, "索引")
         if type(data["schema"]) is not int or any(data[k] != v for k, v in _HEADER.items()):
             raise MeiError("需要 unstable 软件包索引 Schema 1")
@@ -109,7 +116,7 @@ class Index:
             if _key(entry) in seen:
                 raise MeiError(f"索引含重复身份 {_key(entry)}")
             seen.add(_key(entry))
-        return cls(root, entries, hashlib.sha256(raw).hexdigest())
+        return cls(root, entries, digest)
 
     def archive(self, entry: dict) -> Path:
         path = self.root / location(entry)
@@ -134,14 +141,18 @@ class Index:
 
     def summary(self):
         return {
-            "suite": _HEADER["suite"],
+            "suite": self.suite,
+            **(self.provenance or {}),
             "sha256": self.digest,
             **({"commit": self.commit} if self.commit else {}),
         }
 
 
-def build_index(root: Path, paths: list[Path], *, yank: tuple[str, ...] = ()) -> Index:
+def build_index(
+    root: Path, paths: list[Path], *, yank: tuple[str, ...] = (), suite: str = "unstable"
+) -> Index:
     """只追加新身份。撤回以完整摘要指定，重复发布不恢复已撤回条目。"""
+    check_structure("id", suite)
     root = root.expanduser().resolve()
     pool = root / "pool"
     if pool.is_symlink():
@@ -154,14 +165,14 @@ def build_index(root: Path, paths: list[Path], *, yank: tuple[str, ...] = ()) ->
         raise MeiError(f"软件源正在发布，检查锁目录 {lock}") from exc
     try:
         with tempfile.TemporaryDirectory(dir=root) as tmp:
-            return _publish(root, paths, set(yank), Path(tmp))
+            return _publish(root, paths, set(yank), Path(tmp), suite)
     finally:
         lock.rmdir()
 
 
-def _publish(root: Path, paths: list[Path], yank: set[str], tmp: Path) -> Index:
+def _publish(root: Path, paths: list[Path], yank: set[str], tmp: Path, suite: str) -> Index:
     index = root / "index.json"
-    previous = Index.load(root) if index.exists() or index.is_symlink() else None
+    previous = Index.load(root, suite=suite) if index.exists() or index.is_symlink() else None
     records = {_key(e): e for e in previous.entries} if previous else {}
     binary = previous.binary if previous else None
     staged = {}
@@ -195,7 +206,7 @@ def _publish(root: Path, paths: list[Path], yank: set[str], tmp: Path) -> Index:
             yank.remove(entry["sha256"])
     if yank:
         raise MeiError(f"撤回摘要不存在 {sorted(yank)}")
-    header = _BINARY if binary else _HEADER
+    header = {**_BINARY, "suite": suite} if binary else _HEADER
     raw = (
         json.dumps(
             {**header, "packages": entries}, ensure_ascii=False, indent=2, sort_keys=not binary
@@ -204,7 +215,7 @@ def _publish(root: Path, paths: list[Path], yank: set[str], tmp: Path) -> Index:
     ).encode()
     pending = tmp / "index.json"
     pending.write_bytes(raw)
-    result = Index.load(tmp)
+    result = Index.load(tmp, suite=suite)
     result.root = root
     for entry in entries:
         if root / location(entry) not in staged:

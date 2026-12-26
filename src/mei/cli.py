@@ -363,7 +363,11 @@ def execute(args: argparse.Namespace) -> int:
         return show_manifest(args)
     except (MeiError, OSError, ValueError, subprocess.SubprocessError) as exc:
         if getattr(args, "json", False):
-            emit(getattr(args, "mei_scope", None) or manifest_scope(args), None, [str(exc)])
+            emit(
+                getattr(args, "mei_scope", None) or manifest_scope(args),
+                getattr(exc, "detail", None),
+                [str(exc)],
+            )
         else:
             print(f"[错误] {exc}", file=sys.stderr)
         return getattr(exc, "exit_code", 1)
