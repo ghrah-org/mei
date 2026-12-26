@@ -52,3 +52,82 @@ def test_no_legacy_sources_or_colliding_instance_names():
         for extra in ({"components": {}}, {"templates": data["services"]}, {"schema": True}):
             with pytest.raises(MeiError):
                 distribution_documents(snap, "desktop-demo", data | extra)
+
+
+def _kernel_layout():
+    return {
+        "kind": "package-distribution",
+        "schema": 1,
+        "id": "kernel-only",
+        "version": "0.3.0-alpha.1",
+        "members": ["ghrah-kernel", "ghrah-service-manager"],
+        "system": {
+            "runtime": {"id": "python", "schema": 1, "options": {"version": "==3.15.*"}},
+            "kernel": {"package": "ghrah-kernel", "artifact": "wheel"},
+        },
+        "boot": {"enabled": []},
+    }
+
+
+@pytest.mark.parametrize("case", ["wheel", "foreign-names", "executable"])
+def test_legacy_kernel_binding(tmp_path, case):
+    from mei.package_distribution import bind_distribution
+
+    data = _kernel_layout()
+    wheel = {"kind": "package", "format": "wheel", "path": "example.whl"}
+    catalog = {name: {"wheel": wheel} for name in data["members"]}
+    if case == "wheel":
+        graph, uses = bind_distribution(data, tmp_path / "layout", tmp_path, catalog)
+        assert not graph.native_kernel and uses == {}
+        return
+    if case == "executable":
+        catalog["ghrah-kernel"]["wheel"] = {"kind": "executable", "format": "executable"}
+        error = "package/wheel"
+    else:
+        data["members"].append("other")
+        data["system"]["names"] = "names"
+        data["services"] = {"names": {"package": "other", "definition": "names"}}
+        data["boot"]["enabled"].append("names")
+        catalog["other"] = {
+            "wheel": wheel,
+            "@names": {"kind": "assets", "format": "ghrah-service", "path": "names.toml"},
+        }
+        (tmp_path / "other").mkdir()
+        (tmp_path / "other/names.toml").write_text(
+            'kind="service"\nschema=2\nid="names"\nprovider="namespace"\n'
+            'service_kind="namespace"\n[entry]\nartifact="wheel"\n'
+            'loader.id="python-module"\nloader.schema=1\n'
+            'loader.options.module="ghrah_kernel.integration.entry"\n'
+            '[schemes.ns]\ncontract="ghrah.namespace/v1"\n'
+            'actions=["bind","unbind","inspect","replace_bindings","binding_result"]\n'
+        )
+        error = "命名根"
+    with pytest.raises(MeiError, match=error):
+        bind_distribution(data, tmp_path / "layout", tmp_path, catalog)
+
+
+@pytest.mark.parametrize("fault", ["old", "ordinary", "private", "tree", "extra", "unlocked"])
+def test_kernel_resource_is_versioned_and_exclusive(fault):
+    from mei.package_runtime import kernel_resource
+
+    data = _kernel_layout()
+    data["schema"] = 2
+    data["members"].append("ghrah-kernel-rs")
+    data["system"]["kernel"] = {"resource": "native"}
+    ref = dict(package="ghrah-kernel-rs", export="kernel-host", format="executable", members=[])
+    data["resources"] = {"native": ref}
+    assert kernel_resource(data) == "native"
+    if fault == "old":
+        data["schema"] = 1
+    elif fault == "ordinary":
+        ref.update(package="other")
+    elif fault == "private":
+        ref["name"] = ref.pop("export")
+    elif fault == "tree":
+        ref["members"].append("program")
+    elif fault == "extra":
+        data["system"]["kernel"]["path"] = "/bin/other"
+    else:
+        data["members"].pop()
+    with pytest.raises(ValueError, match="system.kernel"):
+        kernel_resource(data)

@@ -6,7 +6,7 @@
 
 该包管理器设计上包含了类似Linux发行版的软件包安装、依赖解析和更新系统等维护功能，也包含了类似Cargo等的项目管理功能。
 
-当前预览版 `0.1.0a2` 以 [打包配方](ghrah/recipe.toml) 声明自身。Schema 3 使用独立验证的归档和本地目录索引。先模拟安装并保存计划，提交后从只读快照装配。搭配 `ghrah-toolchain==0.3.0a1`。运行时实例无需安装工具包。旧组件工程、Git 同步和 ZIP 命令仅保留给历史实例和仍在迁移的消费者。两代索引与安装根必须分开。
+当前预览版 `0.1.0a3` 以 [打包配方](ghrah/recipe.toml) 声明自身。Schema 3 使用独立验证的归档和本地目录索引。先模拟安装并保存计划，提交后从只读快照装配。搭配 `ghrah-toolchain==0.3.0a2`。运行时实例无需安装工具包。旧组件工程、Git 同步和 ZIP 命令仅保留给历史实例和仍在迁移的消费者。两代索引与安装根必须分开。
 
 配套 wheel 统一设置 `SOURCE_DATE_EPOCH=315532800` 并使用 `uv-build-constraints.txt`。在本仓库执行 `SOURCE_DATE_EPOCH=315532800 uv build --no-sources --wheel --build-constraints uv-build-constraints.txt`。工具链按锁文件校验 wheel 摘要。
 
@@ -252,7 +252,7 @@ uv build --wheel --build-constraints uv-build-constraints.txt
 
 ## 作为 v0.3.0 的可选命令组件交付
 
-旧格式的[组件清单](component.toml) 用于兼容现有工程，遵循[组件声明规范](docs/component-manifest.md)。组件与命令名均为 `mei`。组件独立版本采用 SemVer，Python 包采用 PEP 440，例如 `0.1.0-alpha.2` 对应 `0.1.0a2`。构建先执行 `verify-identity`，核对名称、版本、许可和命令入口，再由 uv 生成唯一的 `wheel` 制品。它没有前置组件、服务定义、绑定、开机项或默认写权限。
+旧格式的[组件清单](component.toml) 用于兼容现有工程，遵循[组件声明规范](docs/component-manifest.md)。组件与命令名均为 `mei`。组件独立版本采用 SemVer，Python 包采用 PEP 440，例如 `0.1.0-alpha.3` 对应 `0.1.0a3`。构建先执行 `verify-identity`，核对名称、版本、许可和命令入口，再由 uv 生成唯一的 `wheel` 制品。它没有前置组件、服务定义、绑定、开机项或默认写权限。
 
 发行方可在 Schema 4 发行版中选入固定提交。下面从受信本地仓生成 TOML 片段，先确认 HEAD 包含要交付的全部文件。共享发行版应使用所有构建机都能读取的仓库 URL。
 

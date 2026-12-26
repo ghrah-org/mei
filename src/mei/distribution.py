@@ -7,6 +7,7 @@ from pathlib import Path
 from mei.component import Component, load_component, relative_path, source_root
 from mei.errors import SourceError
 from mei.manifest import ManifestError, _acyclic, _load, _reference, validate_toml
+from mei.package_runtime import NAMES_ACTIONS
 from mei.service import (
     LIFECYCLE,
     check_actions,
@@ -67,7 +68,10 @@ class Distribution:
         data: dict,
         components: dict[str, Component],
         deliveries: dict[str, tuple[Path, dict]] | None = None,
+        *,
+        native_kernel: bool = False,
     ) -> None:
+        self.native_kernel = native_kernel
         self.path = path
         self.data = data
         self.components = components
@@ -219,7 +223,13 @@ class Distribution:
 
     def _check_bootstrap(self) -> None:
         system = self.system_plan()
-        self._artifact(system["kernel"], "package", "wheel", "system.kernel")
+        sdk = system["kernel"]
+        if self.native_kernel:
+            self._artifact(system["kernel"], "executable", "executable", "system.kernel")
+            sdk = {"component": "ghrah-kernel", "artifact": "wheel"}
+        self._artifact(
+            sdk, "package", "wheel", "system.sdk" if self.native_kernel else "system.kernel"
+        )
         name = "ghrah-service-manager"
         _reference(self.data["components"], name, f"{self.path}:components")
         source = self.deliveries.get(name)
@@ -260,8 +270,15 @@ class Distribution:
                 or definition["service_kind"] != "namespace"
                 or entry.get("module") != "ghrah_kernel.integration.entry"
                 or ns.get("contract") != NAMESPACE
-                or self.services[name]["component"] != system["kernel"]["component"]
-                or entry["artifact"] != system["kernel"]["artifact"]
+                or self.services[name]["component"] != sdk["component"]
+                or (
+                    self.native_kernel
+                    and (
+                        self.services[name]["definition"] != "@names"
+                        or sorted(ns["actions"]) != sorted(NAMES_ACTIONS)
+                    )
+                )
+                or entry["artifact"] != sdk["artifact"]
             ):
                 raise ManifestError(
                     f"{self.path}:system.names: {self.definition_paths[name]} 不符合命名根契约"

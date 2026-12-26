@@ -1,7 +1,7 @@
 kind = "component"
 schema = 4
 id = "mei"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 license = "Apache-2.0"
 description = "ghrah 组件开发与系统包管理命令"
 
