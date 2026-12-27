@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""外部管理端的软件源。显式同步本地 Git，查询和事务只读已经核验的快照。"""
+"""外部管理端的软件源。显式同步本地或远程源，查询和事务只读已经核验的快照。"""
 
 import hashlib
 import json
@@ -9,8 +9,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from mei.errors import MeiError
-from mei.index import _LIMIT, Index, _key, location
+from mei import channel_cache
+from mei.errors import MeiError, MissingArchiveError
+from mei.index import _LIMIT, Index, location
 from mei.package_metadata import SHA256
 from mei.package_snapshot import merge_indexes
 
@@ -36,9 +37,13 @@ def _read(home: Path) -> dict:
         if data["active"] is not None and data["active"] not in sources:
             raise ValueError
         for name, source in sources.items():
+            if not isinstance(source, dict) or not _NAME.fullmatch(name):
+                raise ValueError
+            if "kind" in source:
+                channel_cache.validate(source)
+                continue
             if (
-                not _NAME.fullmatch(name)
-                or not Path(source["path"]).is_absolute()
+                not Path(source["path"]).is_absolute()
                 or not _NAME.fullmatch(source["branch"])
                 or (source["commit"], source["sha256"]) != (None, None)
                 and not (_COMMIT.fullmatch(source["commit"]) and SHA256.fullmatch(source["sha256"]))
@@ -50,6 +55,8 @@ def _read(home: Path) -> dict:
 
 
 def _cached(home: Path, source: dict) -> Index:
+    if "kind" in source:
+        return channel_cache.cached(home, source)
     if not source["commit"]:
         raise MeiError("软件源尚未同步，请先运行 mei sync")
     index = Index.load(home / "snapshots" / source["commit"])
@@ -59,15 +66,18 @@ def _cached(home: Path, source: dict) -> Index:
     return index
 
 
-def selected_index(explicit: Path | None) -> Index | None:
+def selected_index(explicit: Path | None, *, suite: str | None = None) -> Index | None:
     path = explicit or os.environ.get("MEI_INDEX")
     if path:
-        return Index.load(Path(path))
+        return Index.load(Path(path), suite=suite or "unstable")
     home = _home()
     data = _read(home)
     if data["active"] is None:
         return None
-    return _cached(home, data["sources"][data["active"]])
+    index = _cached(home, data["sources"][data["active"]])
+    if suite and index.suite != suite:
+        raise MeiError("默认软件源渠道不匹配")
+    return index
 
 
 _EMPTY = b'{"kind":"package-index","schema":2,"suite":"unstable","packages":[]}'
@@ -100,7 +110,7 @@ class PackageSources:
         for source in self.origins[sha]:
             if (source.root / location(row)).exists():
                 return source, row
-        raise MeiError(f"离线源缺少归档 {row['id']} {sha}")
+        raise MissingArchiveError(row["id"], sha, self.digest, row["target"])
 
     def inspect(self, sha):
         source, row = self._origin(sha)
@@ -171,15 +181,7 @@ def _sync(home: Path, source: dict, tmp: Path) -> None:
         prior = Index.load(tmp)
         if prior.digest != source["sha256"]:
             raise MeiError("旧提交与软件源记录不符")
-        if prior.binary != index.binary:
-            raise MeiError("禁止替换软件源索引格式")
-        entries = {_key(entry): entry for entry in index.entries}
-        for previous in prior.entries:
-            current = entries.get(_key(previous))
-            if not current or current["sha256"] != previous["sha256"]:
-                raise MeiError(f"禁止删除或同号重发 {_key(previous)}，请保留记录并标记撤回")
-            if previous["yanked"] and not current["yanked"]:
-                raise MeiError(f"禁止抹去撤回记录 {_key(previous)}")
+        channel_cache.check_history(prior, index)
     for entry in index.entries:
         extract(commit, stage, location(entry), entry["size"])
     index.verify()
@@ -199,7 +201,20 @@ def _sync(home: Path, source: dict, tmp: Path) -> None:
 
 
 def configure(
-    action: str, name: str | None = None, path: Path | None = None, branch: str = "unstable"
+    action: str,
+    name: str | None = None,
+    path: Path | None = None,
+    branch: str = "unstable",
+    *,
+    url: str | None = None,
+    publisher: str | None = None,
+    key: Path | None = None,
+    channel: str = "unstable",
+    target: str | None = None,
+    previous: str | None = None,
+    packages: tuple[str, ...] = (),
+    archives: tuple[str, ...] = (),
+    recover: tuple[str, ...] = (),
 ) -> dict:
     home = _home()
     if action == "list":
@@ -217,7 +232,17 @@ def configure(
             sources = data["sources"]
             if action == "sync" and name is None:
                 name = data["active"]
-            if action == "add":
+            if action in ("add-directory", "add-remote"):
+                if not name or not _NAME.fullmatch(name) or name in sources:
+                    raise MeiError("无效或已存在的软件源名称")
+                if (action == "add-remote") != (url is not None):
+                    raise MeiError("远程源需要指定 URL")
+                sources[name] = channel_cache.register(
+                    path, url=url, publisher=publisher, key=key, channel=channel, target=target
+                )
+                if data["active"] is None:
+                    data["active"] = name
+            elif action == "add":
                 if not name or not _NAME.fullmatch(name) or not _NAME.fullmatch(branch):
                     raise MeiError("无效的软件源名称或分支")
                 _git(tmp, "check-ref-format", "refs/heads/" + branch)
@@ -239,8 +264,17 @@ def configure(
                 del sources[name]
                 if name == data["active"]:
                     data["active"] = None
+            elif action == "rotate":
+                if not key or not previous:
+                    raise MeiError("需要新公钥和原公钥摘要")
+                channel_cache.rotate(sources[name], key, previous)
             elif action == "sync":
-                _sync(home, sources[name], tmp)
+                if "kind" in sources[name]:
+                    channel_cache.synchronize(home, sources[name], tmp, packages, archives, recover)
+                elif packages or archives or recover:
+                    raise MeiError("旧 Git 同步不支持筛选和撤回恢复")
+                else:
+                    _sync(home, sources[name], tmp)
             else:
                 raise MeiError("未知的软件源操作")
             pending = tmp / "sources.json"

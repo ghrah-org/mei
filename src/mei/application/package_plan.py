@@ -5,8 +5,8 @@ from collections.abc import Sequence
 
 from mei import postinst
 from mei.entity.resolution import Candidates, ResolutionError, check_selection
-from mei.errors import MeiError
-from mei.native_artifact import execution_target, target_parts
+from mei.errors import MeiError, MissingArchiveError
+from mei.native_artifact import execution_target, incompatibility, target_parts
 from mei.package_contract import IDENTITY, check_structure, read_document
 from mei.package_snapshot import InstalledSnapshot, changes, check_installed
 from mei.sources import PackageSources
@@ -26,7 +26,7 @@ def _replay(plan, base, old, sources, removed, recover):
             continue
         row = sources.by_hash.get(sha)
         if not row or row["id"] != key:
-            raise MeiError(f"离线源缺少精确归档 {key} {sha}")
+            raise MissingArchiveError(key, sha, sources.digest, base["target"])
         if row["yanked"] and sha not in recover:
             raise MeiError(f"{key} 已撤回，设备未批准恢复 {sha}")
         selected[key] = row
@@ -62,6 +62,9 @@ def package_plan(
     target = "-".join(target_parts(target or platform or execution_target()))
     if snapshot and ((root_id and root_id != root) or target != platform):
         raise MeiError("安装根或目标与基线不符")
+    for index in sources.indexes:
+        if index.provenance and incompatibility(index.provenance["target"], target):
+            raise MeiError("计划与已核验渠道的执行目标不符")
     old = snapshot.entries() if snapshot else {}
     direct = set(snapshot.requests()) if snapshot else set()
     check_installed(sources.by_hash.values(), old)
@@ -132,13 +135,17 @@ def package_plan(
     pending = {}
     hooks = {}
     recovered = []
+    locks = {}
 
     def inspect(key):
         if key not in allowed:
             raise MeiError(f"计划包含与请求无关的变更 {key}")
         row = selected[key]
         sha = row["sha256"]
-        meta = sources.inspect(sha)["package"]
+        verified = sources.inspect(sha)
+        meta = verified["package"]
+        if "distribution_lock" in verified:
+            locks[key] = verified["distribution_lock"]
         if row["yanked"]:
             recovered.append(dict(id=key, sha256=sha, source_sha256=sources.digest))
         if meta["hooks"]:
@@ -147,6 +154,8 @@ def package_plan(
         return bool(meta["hooks"])
 
     delta = changes(old, selected, inspect)
+    if set(recover) != {r["sha256"] for r in recovered}:
+        raise MeiError("恢复授权与计划实际需要的撤回摘要不一致")
     plan = {**base, "changes": delta}
     if supplied and plan != supplied:
         raise MeiError("package-plan.changes 顺序、摘要或执行条件不符")
@@ -154,6 +163,30 @@ def package_plan(
 
     def pin(row):
         return {k: row[k] for k in (*IDENTITY, "sha256")} if row else None
+
+    # 新组合来自刚验过的私有归档。保留的组合只读安装快照，不依赖来源仍然在线。
+    if snapshot:
+        for key in old.keys() & selected.keys():
+            if old[key]["sha256"] != selected[key]["sha256"]:
+                continue
+            if any(a["format"] == "distribution-lock" for a in snapshot.metadata(key)["artifacts"]):
+                raw, _ = snapshot.distribution(key)
+                locks[key] = read_document("distribution-lock", raw)
+    try:
+        for profile, lock in sorted(locks.items()):
+            members = {}
+            for expected in lock["members"]:
+                key = expected["id"]
+                if pin(selected.get(key)) != expected:
+                    raise MeiError(
+                        f"distribution-lock: {profile} 要求成员 {key} 精确匹配 {expected['sha256']}"
+                    )
+                members[key] = selected[key]
+            check_selection(members, target)
+    except MeiError as exc:
+        if supplied:
+            raise
+        return {**report, "compatible": False, "plan": None, "diagnostics": [str(exc)]}
 
     reasons = {key: dict(direct=key in direct, required_by=[]) for key in sorted(selected)}
     for name in sorted(selected):
