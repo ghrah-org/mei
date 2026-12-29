@@ -10,10 +10,12 @@
     "version": {"type":"string","pattern":"^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*))*)?(?:\\+[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*)?$","not":{"pattern":"[+\\r\\n]"}},
     "relation": {
       "type":"object","additionalProperties":false,"required":["id","version"],
+      "dependentRequired":{"development_revision":["revision"]},
       "properties": {
         "id": {"$ref":"#/$defs/id"},
         "version": {"$ref":"#/$defs/text"},
-        "revision": {"$ref":"#/$defs/revision"}
+        "revision": {"$ref":"#/$defs/revision"},
+        "development_revision": {"$ref":"#/$defs/revision"}
       }
     },
     "artifact": {
@@ -53,6 +55,7 @@
         "id": {"$ref":"#/$defs/id"},
         "version": {"$ref":"#/$defs/version"},
         "revision": {"$ref":"#/$defs/revision"},
+        "development_revision": {"$ref":"#/$defs/revision"},
         "target": {"$ref":"#/$defs/target"},
         "summary": {"$ref":"#/$defs/text"},
         "license": {"$ref":"#/$defs/text"},
@@ -73,6 +76,7 @@
         "id": {"$ref":"#/$defs/id"},
         "version": {"$ref":"#/$defs/version"},
         "revision": {"$ref":"#/$defs/revision"},
+        "development_revision": {"$ref":"#/$defs/revision"},
         "target": {"$ref":"#/$defs/target"},
         "sha256": {"$ref":"#/$defs/sha256"}
       }
@@ -83,6 +87,7 @@
         "id": {"$ref":"#/$defs/id"},
         "version": {"$ref":"#/$defs/version"},
         "revision": {"$ref":"#/$defs/revision"},
+        "development_revision": {"$ref":"#/$defs/revision"},
         "target": {"$ref":"#/$defs/target"},
         "sha256": {"$ref":"#/$defs/sha256"},
         "summary": {"$ref":"#/$defs/text"},

@@ -10,6 +10,7 @@ from packaging.markers import UndefinedComparison, UndefinedEnvironmentName
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
+from mei.entity.revision import identity_fields, revision_key, revision_text
 from mei.errors import MeiError
 from mei.native_artifact import incompatibility
 from mei.package_metadata import version_terms
@@ -37,6 +38,8 @@ def matches(relation: dict, selected: dict, *, conflict: bool) -> bool:
     """核对依赖或冲突区间、预发布版本及最低修订。"""
     value = semver(selected["version"])
     terms = version_terms(relation["version"], relation["id"])
+    if "development_revision" in relation and "revision" not in relation:
+        raise MeiError(f"{relation['id']} 指定开发修订时必须同时指定 revision")
     if "revision" in relation and (len(terms) != 1 or terms[0][0] != "="):
         raise MeiError(f"{relation['id']} 仅精确版本可指定最低修订")
     allow_pre = conflict or value[1]
@@ -46,11 +49,13 @@ def matches(relation: dict, selected: dict, *, conflict: bool) -> bool:
             return False
         if not bound[1] and value[0] == bound[0]:
             allow_pre = True
-    return allow_pre and selected["revision"] >= relation.get("revision", 1)
+    return allow_pre and (
+        "revision" not in relation or revision_key(selected) >= revision_key(relation)
+    )
 
 
 def release(meta: dict) -> tuple:
-    return semver(meta["version"]), meta["revision"]
+    return semver(meta["version"]), *revision_key(meta)
 
 
 def preference(meta: dict, installed: str | None, digest: str) -> tuple:
@@ -73,7 +78,7 @@ class Package:
     def summary(self) -> dict:
         """返回变更前后可公开的包信息。"""
         return {
-            **{key: self.meta[key] for key in ("id", "version", "revision", "target")},
+            **identity_fields(self.meta),
             "sha256": self.sha256,
             "services": self.services,
             "hooks": sorted(self.meta["hooks"]),
@@ -85,7 +90,7 @@ class Package:
 
     def label(self) -> str:
         """返回供诊断使用的身份。"""
-        return "{id} {version} 修订 {revision}".format_map(self.meta)
+        return f"{self.meta['id']} {self.meta['version']} 修订 {revision_text(self.meta)}"
 
 
 def propose(
@@ -128,7 +133,7 @@ def _check_selection(profile: Package, selected: dict[str, Package]) -> list[str
             continue
         if "interface_sha256" not in rule:
             errors.append(f"{profile.label()} 固定了 {name} 的归档摘要，不能单独替换")
-        elif member.order() <= (semver(rule["version"]), rule["revision"]):
+        elif member.order() <= release(rule):
             errors.append(f"{name} 替代归档必须高于 {profile.label()} 的基线版本与修订")
         elif member.interface != rule["interface_sha256"]:
             errors.append(
@@ -151,7 +156,7 @@ def check_relations(selected: dict[str, Package], target: str) -> list[str]:
                 other = selected.get(relation["id"])
                 wanted = "{id} {version}".format_map(relation)
                 if "revision" in relation:
-                    wanted += f" 修订 ≥ {relation['revision']}"
+                    wanted += f" 修订 ≥ {revision_text(relation)}"
                 if other is None:
                     if not conflict:
                         errors.append(f"{package.label()} 缺少依赖 {wanted}")

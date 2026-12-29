@@ -8,6 +8,7 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from mei import package_objects
+from mei.entity.revision import identity_key
 from mei.errors import MeiError
 from mei.package_snapshot import InstalledSnapshot
 from mei.staging import _ordinary
@@ -127,7 +128,7 @@ def database(root, *, write=False, create=False):
                 db.execute("BEGIN")
             if db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION or (
                 version := db.execute("PRAGMA user_version").fetchone()[0]
-            ) not in (1, 2):
+            ) not in (1, 2, 3):
                 raise MeiError("不支持的系统包安装库")
             if write and version == 1:
                 with atomic(db):
@@ -136,6 +137,54 @@ def database(root, *, write=False, create=False):
             yield db
     except sqlite3.Error as exc:
         raise MeiError(f"系统包安装库错误 {exc}") from exc
+
+
+def check_identities(db, rows):
+    """复核全部历史身份，包括已退出快照保留窗口的包。预检不迁移数据库。"""
+    has_development = db.execute("PRAGMA user_version").fetchone()[0] >= 3
+    for row in rows:
+        if "development_revision" in row:
+            if not has_development:
+                continue
+            prior = db.execute(
+                """SELECT sha FROM development_identities WHERE id=:id AND version=:version
+                   AND revision=:revision AND development_revision=:development_revision
+                   AND target=:target""",
+                row,
+            ).fetchone()
+        else:
+            prior = db.execute(
+                """SELECT sha FROM identities WHERE id=:id AND version=:version
+                   AND revision=:revision AND target=:target""",
+                row,
+            ).fetchone()
+        if prior and prior[0] != row["sha256"]:
+            raise MeiError(f"禁止与历史身份同号重发 {identity_key(row)}")
+
+
+def remember_identities(db, pins):
+    """在首次提交开发包的同一事务中增设历史表，旧客户端将拒绝打开第 3 版库。"""
+    if (
+        any("development_revision" in pin for pin in pins)
+        and db.execute("PRAGMA user_version").fetchone()[0] == 2
+    ):
+        db.execute("""CREATE TABLE development_identities(
+            id TEXT,version TEXT,revision INTEGER,development_revision INTEGER,
+            target TEXT,sha TEXT NOT NULL,
+            PRIMARY KEY(id,version,revision,development_revision,target))""")
+        db.execute("PRAGMA user_version=3")
+    for pin in pins:
+        if "development_revision" in pin:
+            db.execute(
+                """INSERT OR IGNORE INTO development_identities VALUES(
+                   :id,:version,:revision,:development_revision,:target,:sha256)""",
+                pin,
+            )
+        else:
+            db.execute(
+                "INSERT OR IGNORE INTO identities VALUES(:id,:version,:revision,:target,:sha256)",
+                pin,
+            )
 
 
 def latest(db):

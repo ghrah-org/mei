@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from mei.adapters.console import emit
+from mei.entity.revision import package_label
 from mei.errors import MeiError
 
 
@@ -201,9 +202,7 @@ def _index(args: argparse.Namespace) -> int:
         print(f"{index.suite}  {len(index.entries)} 份归档  SHA-256 {index.digest}")
         if args.index_action == "list":
             for entry in index.entries:
-                label = "{id} {version} 修订 {revision} ({target})".format_map(
-                    entry.get("package", entry)
-                )
+                label = package_label(entry.get("package", entry))
                 print(label + (" 已撤回" if entry["yanked"] else ""))
         else:
             print("已核验全部归档")
@@ -414,9 +413,7 @@ def execute_offline(args: argparse.Namespace) -> int:
         for change in result.get("changes", []):
             print(
                 " → ".join(
-                    "{id} {version} 修订 {revision} ({target})".format_map(item)
-                    for item in (change["before"], change["after"])
-                    if item
+                    package_label(item) for item in (change["before"], change["after"]) if item
                 )
             )
             if change["postinst"]:

@@ -5,9 +5,10 @@ from collections.abc import Sequence
 
 from mei import postinst
 from mei.entity.resolution import Candidates, ResolutionError, check_selection
+from mei.entity.revision import identity_fields
 from mei.errors import MeiError, MissingArchiveError
 from mei.native_artifact import execution_target, incompatibility, target_parts
-from mei.package_contract import IDENTITY, check_structure, read_document
+from mei.package_contract import check_structure, read_document
 from mei.package_snapshot import InstalledSnapshot, changes, check_installed
 from mei.sources import PackageSources
 
@@ -162,7 +163,7 @@ def package_plan(
     check_structure("package-plan", plan)
 
     def pin(row):
-        return {k: row[k] for k in (*IDENTITY, "sha256")} if row else None
+        return {**identity_fields(row), "sha256": row["sha256"]} if row else None
 
     # 新组合来自刚验过的私有归档。保留的组合只读安装快照，不依赖来源仍然在线。
     if snapshot:

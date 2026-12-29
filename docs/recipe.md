@@ -39,6 +39,21 @@ mei recipe build ./project --development --out ./preview --json
 
 第二条命令接受开发快照。Git 工作树使用受控文件和未被忽略的新增文件。没有 Git 仓库时，普通本地来源须用 `include` 列出输入。配方目录另行快照。回执用 `source_mode = "development"` 标识此类结果，不能作为发布锁。显式固定的 Git 来源始终从指定提交读取。
 
+### 指定开发修订
+
+要把本地修改作为一次独立升级交给测试安装根，同时指定 `--development` 和 `--development-revision N`。例如配方中 `revision = 5`，第一次和第二次构建分别生成 `r5-dev.1` 和 `r5-dev.2`。
+
+```sh
+mei recipe build ./project --development --development-revision 1 --out ./dev1 --json
+# 修改源码后使用新序号
+mei recipe build ./project --development --development-revision 2 --out ./dev2 --json
+```
+
+- 单用 `--development` 只接受工作树快照，保留配方中的包身份。若把改过内容的快照和同号正式包放入同一软件源，索引会拒绝同号重发。
+- 序号由调用方指定，范围为 1 至 2147483647。mei 不查询软件源或分配序号。多包共用本次序号，各自保留配方版本、基线修订和依赖条件。构建不会改写配方。
+- `build.json` 的 `development_revision`、命令 JSON 的 `data.build.development_revision` 和各包记录都保存本次序号。归档名例如 `demo-1.0.0-5-dev.2-linux-x86_64.ghpkg`。构建完成后仍需将归档加入软件源并同步。
+- 同一版本下，下一正式修订 `r6` 高于所有 `r5-dev.N`。回到原来的 `r5` 属于降级。详见[正式修订与开发修订](package-contracts.md#正式修订与开发修订)。
+
 ### 原生动作的运行条件
 
 构建目标须与宿主匹配。工具探测和原生动作默认使用[官方 MXC 执行器](#使用官方-mxc-执行器)。没有声明工具和动作的纯资源配方无需执行器。运行有动作的配方前，请先检查其来源和命令。运行环境允许工具写入挂载的本机依赖缓存，只应执行受信任的配方。

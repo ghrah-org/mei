@@ -4,16 +4,19 @@
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
 
 import pytest
+from packaging_samples import BACKEND, ROOT, WEB
 
 from mei.application.packaging import build_recipe
 from mei.cli import main
-from mei.errors import BuildError
+from mei.errors import BuildError, MeiError
+from mei.index import build_index
 from mei.recipe import load_recipe
 
 BASE = """kind="packaging"
@@ -91,9 +94,82 @@ def test_release_and_snapshot(project, tmp_path, capsys):
     with pytest.raises(BuildError, match="example.lock"):
         build_recipe(load_recipe(project), other)
     assert not other.exists()
-    build_recipe(load_recipe(project), other, development=True)
+    preview = build_recipe(load_recipe(project), other, development=True)
+    assert "development_revision" not in preview["packages"]["demo"]["record"]
+    assert "development_revision" not in preview["build"]
+    assert "development_revision" not in receipt(other)
     assert receipt(other)["source_mode"] == "development"
     assert receipt(other)["sources"]["main"]["sha256"] != source["sha256"]
+
+
+def test_numbered_build_uses_worktree_without_changing_recipe(project, tmp_path, capsys):
+    path = project / "ghrah/recipe.toml"
+    recipe = load_recipe(project)
+    data = project / "src/data"
+    data.write_text("local change")
+    out = tmp_path / "first"
+    command = ["recipe", "build", str(project), "--development", "--development-revision", "1"]
+    assert main([*command, "--out", str(out), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)["data"]
+    report = receipt(out)
+    assert report["source_mode"] == "development"
+    assert report["development_revision"] == result["build"]["development_revision"] == 1
+    assert result["packages"]["demo"]["record"]["development_revision"] == 1
+    assert (out / "packages/demo/data/share/data").read_text() == "local change"
+    file = result["archives"]["demo"]["file"]
+    assert file == "demo-1.0.0-1-dev.1-linux-x86_64.ghpkg"
+    index = build_index(tmp_path / "source", [out / "archives" / file])
+    again = tmp_path / "again"
+    build_recipe(recipe, again, development=True, development_revision=1)
+    assert build_index(index.root, [again / "archives" / file]).digest == index.digest
+    data.write_text("another change")
+    conflict = tmp_path / "conflict"
+    build_recipe(recipe, conflict, development=True, development_revision=1)
+    with pytest.raises(MeiError, match="同号重发"):
+        build_index(index.root, [conflict / "archives" / file])
+    other = tmp_path / "second"
+    second = build_recipe(recipe, other, development=True, development_revision=2)
+    assert second["packages"]["demo"]["record"]["development_revision"] == 2
+    assert receipt(other)["sources"]["recipe"] == report["sources"]["recipe"]
+    assert "development_revision" not in recipe.packages["demo"]
+    assert path.read_text() == BASE
+
+
+def test_numbered_build_preserves_per_package_baselines_and_relations(tmp_path, capsys):
+    project = shutil.copytree(ROOT / "project", tmp_path / "project")
+    git(project, "init", "-q")
+    out = tmp_path / "out"
+    args = ["recipe", "build", str(project), "--out", str(out), "--development"]
+    assert main([*args, "--development-revision", "2147483647"]) == 0
+    text = capsys.readouterr().out
+    assert "r2-dev.2147483647" in text and "r3-dev.2147483647" in text
+    for name, revision in ((WEB, 2), (BACKEND, 3)):
+        record = json.loads((out / "packages" / name / "control/package.json").read_bytes())
+        assert record["revision"] == revision and record["development_revision"] == 2147483647
+        assert record["requires"] == load_recipe(project).packages[name]["requires"]
+
+
+@pytest.mark.parametrize(
+    "number",
+    ["0", "-1", "2147483648", "1.2", "1_0", "abc", "１", "9" * 5000],
+    ids=["zero", "negative", "overflow", "float", "separator", "word", "unicode", "long"],
+)
+def test_invalid_development_number_fails_before_build(project, tmp_path, capsys, number):
+    out = tmp_path / "out"
+    args = ["recipe", "build", str(project), "--out", str(out), "--development", "--json"]
+    assert main([*args, "--development-revision", number]) == 1
+    assert "development" in json.loads(capsys.readouterr().out)["diagnostics"][0]
+    assert not out.exists()
+
+
+def test_development_revision_requires_snapshot_mode(project, tmp_path, capsys):
+    out = tmp_path / "out"
+    args = ["recipe", "build", str(project), "--out", str(out), "--json"]
+    assert main([*args, "--development-revision", "1"]) == 1
+    assert "同时指定 --development" in json.loads(capsys.readouterr().out)["diagnostics"][0]
+    with pytest.raises(BuildError, match="development_revision"):
+        build_recipe(load_recipe(project), out, development=True, development_revision=True)
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("path", ["src/new", "ghrah/extra"])

@@ -3,11 +3,13 @@
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from mei.archive_writer import write_batch
 from mei.build import sha256_file
+from mei.entity.revision import check_development_revision
 from mei.entity.selection import matches
 from mei.errors import BuildError, MeiError
 from mei.package_allocation import allocate_files, project_package
@@ -29,6 +31,8 @@ def plan_recipe(recipe: Recipe) -> dict:
             "requires": pkg["requires"],
             "conflicts": pkg["conflicts"],
         }
+        if "development_revision" in pkg:
+            packages[name]["development_revision"] = pkg["development_revision"]
         for rule in pkg["requires"]:
             candidate = recipe.packages.get(rule["id"])
             if not candidate or not matches(rule, candidate, conflict=False):
@@ -108,6 +112,7 @@ def build_recipe(
     out: Path,
     *,
     development: bool = False,
+    development_revision: int | None = None,
     lxc_exec: Path | None = None,
     wxc_exec: Path | None = None,
     bubblewrap: bool = False,
@@ -115,6 +120,18 @@ def build_recipe(
     """从离线来源构建并一次交付候选包和外部回执。"""
     out = out.expanduser().absolute()
     try:
+        if development_revision is not None:
+            if not development:
+                raise BuildError("--development-revision 需要同时指定 --development")
+            check_development_revision(development_revision)
+            # 同一份配方可以多次使用，来源摘要仍绑定磁盘原文。
+            recipe = replace(
+                recipe,
+                packages={
+                    name: {**pkg, "development_revision": development_revision}
+                    for name, pkg in recipe.packages.items()
+                },
+            )
         if sum((lxc_exec is not None, wxc_exec is not None, bubblewrap)) > 1:
             raise BuildError("--lxc-exec、--wxc-exec 和 --bubblewrap 互斥")
         _destination(out)
@@ -148,6 +165,8 @@ def build_recipe(
                     for name in recipe.packages
                 },
             }
+            if development_revision is not None:
+                receipt["development_revision"] = development_revision
             if executor is not None:
                 receipt["executor"] = executor
             (tree / "build.json").write_text(
@@ -159,6 +178,8 @@ def build_recipe(
                 "actions": list(recipe.actions),
                 "receipt_sha256": sha256_file(tree / "build.json"),
             }
+            if development_revision is not None:
+                result["build"]["development_revision"] = development_revision
             _publish(tree, out)
             return result
     except (OSError, MeiError) as exc:

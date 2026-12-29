@@ -11,10 +11,13 @@ from importlib.resources import files
 from itertools import pairwise
 from pathlib import Path
 
-from jsonschema import Draft202012Validator
+from jsonschema.protocols import Validator
 
 from mei.component import check_delivery_spelling
+from mei.entity.revision import IDENTITY as IDENTITY
+from mei.entity.revision import identity_fields
 from mei.errors import MeiError
+from mei.manifest import StrictIntegerValidator
 from mei.package import parse_json
 from mei.package_metadata import canonical_path, version_terms
 from mei.service import check_service_artifacts, parse_service
@@ -22,7 +25,6 @@ from mei.service import check_service_artifacts, parse_service
 type Payload = Mapping[str, tuple[bytes, int]]
 type Decoder = Callable[[bytes], tuple[dict[str, bytes], Payload]]
 
-IDENTITY = ("id", "version", "revision", "target")
 _DISTRIBUTION = {"distribution-lock", "distribution-inputs"}
 _FILES = {
     "wheel",
@@ -44,11 +46,11 @@ def digest(raw: bytes) -> str:
 
 
 @cache
-def _validator(section: str) -> Draft202012Validator:
+def _validator(section: str) -> Validator:
     schema = json.loads(files("mei").joinpath("schemas/package-contracts-v1.json").read_bytes())
     if section not in schema["$defs"]:
         raise MeiError(f"未知包契约 {section}")
-    return Draft202012Validator({**schema, "$ref": f"#/$defs/{section}"})
+    return StrictIntegerValidator({**schema, "$ref": f"#/$defs/{section}"})
 
 
 def read_document(section: str, raw: bytes) -> dict | list:
@@ -249,11 +251,12 @@ def validate_contents(control: dict[str, bytes], payload: Payload) -> tuple[dict
 
 def project_entry(meta: dict, sha256: str, size: int, *, yanked: bool) -> dict:
     """从完整验包结果构造索引行，按契约顺序输出关系。"""
-    row = {k: meta[k] for k in IDENTITY}
+    row = identity_fields(meta)
     row.update(sha256=sha256, size=size, summary=meta["summary"], license=meta["license"])
     for field in ("requires", "conflicts"):
         row[field] = [
-            {k: rule[k] for k in ("id", "version", "revision") if k in rule} for rule in meta[field]
+            {k: rule[k] for k in ("id", "version", "revision", "development_revision") if k in rule}
+            for rule in meta[field]
         ]
     return {**row, "yanked": yanked}
 
@@ -304,7 +307,7 @@ class PackageRecord:
 
     def pin(self) -> dict:
         """返回精确身份和归档摘要。"""
-        return {**{k: self._meta[k] for k in IDENTITY}, "sha256": self._sha256}
+        return {**identity_fields(self._meta), "sha256": self._sha256}
 
     def index_entry(self, *, yanked: bool) -> dict:
         """仅投影可查询字段。归档位置由摘要确定。"""
