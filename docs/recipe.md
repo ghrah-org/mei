@@ -41,14 +41,16 @@ mei recipe build ./project --development --out ./preview --json
 
 ### 原生动作的运行条件
 
-当前原生动作要求 Linux 和可用的独立网络与 PID 命名空间。默认使用 `bwrap`，也可以[选择 MXC](#使用官方-mxc-执行器)。构建目标须与宿主匹配。纯资源配方可省去动作和工具。运行有动作的配方前，请先检查其来源和命令。运行环境允许工具写入挂载的本机依赖缓存，只应执行受信任的配方。
+Linux 原生动作要求可用的独立网络与 PID 命名空间。默认使用 `bwrap`，也可以[选择 MXC](#使用官方-mxc-执行器)。[Windows x64](#windows-x64-原生动作) 需要显式指定官方执行器。构建目标须与宿主匹配。纯资源配方可省去动作和工具。运行有动作的配方前，请先检查其来源和命令。运行环境允许工具写入挂载的本机依赖缓存，只应执行受信任的配方。
 
 - 声明的工具必须能从 `PATH` 找到并响应 `--version`。系统工具和输入只读。在 `MEI_INPUTS` 下按来源名读取快照，在 `MEI_WORK` 下按来源名访问工作副本。`MEI_WORK` 下的 `recipe` 是配方目录的只读视图。原生工具应在工作副本中生成产物。
-- 使用独立网络和进程命名空间。uv 和 pnpm 使用本机已有缓存，未准备好的依赖会导致失败。运行环境不转发调用方的凭据和代理。需要的额外环境变量用动作的 `env` 指定，不能覆盖固定变量，例如 `MEI_TARGET`、`MEI_INPUTS`、`MEI_WORK`、`PATH`。
+- 拒绝网络访问。uv 和 pnpm 使用本机已有缓存，未准备好的依赖会导致失败。运行环境不转发调用方的凭据和代理。需要的额外环境变量用动作的 `env` 指定，不能覆盖固定变量，例如 `MEI_TARGET`、`MEI_INPUTS`、`MEI_WORK`、`PATH`。
 - `prepare`、`build`、`check` 依次串行运行。每个动作直接接收 `argv`，上限为 600 秒，配方可以缩短。工具探测上限 30 秒。单个动作的合并输出上限为 1 MiB。超限、非零退出或目录越界会终止构建，命令报告出错动作与诊断，保留已有输出目录。
 - 全部动作通过后，按正常暂存规则分包。输出根的 `build.json` 另记来源、原生锁和配方文件摘要、工具路径及版本、动作顺序、命令摘要和各包记录摘要。准备动作以单独参数引用 `../recipe/patches/` 中的补丁时，回执按参数顺序记录文件和摘要。脚本内部的操作顺序由脚本自身决定。
 
 ### 使用官方 MXC 执行器
+
+#### Linux x86_64 原生动作
 
 Linux x86_64 默认直接使用 Bubblewrap。若要试用 MXC，在构建机上预备 [Microsoft MXC 1.3.0](https://github.com/microsoft/mxc/releases/tag/v1.3.0) 发行包中的 `x64/lxc-exec`，赋予执行权限。在 `build` 命令中传入它的绝对路径。执行器由构建者选择，配方不能指定。纯资源构建不会启动或加载执行器。
 
@@ -56,7 +58,7 @@ Linux x86_64 默认直接使用 Bubblewrap。若要试用 MXC，在构建机上�
 mei recipe build ./project --lxc-exec /opt/mxc/1.3.0/lxc-exec --out ./build/mxc
 ```
 
-选择 MXC 后，mei 将工具探测和配方动作交给官方执行器，使用 `containment = "process"`。本次验证的 Linux 后端由 MXC 自行调用 Bubblewrap，构建机仍需安装 `bwrap`。mei 不再创建外层沙箱。每次启动都校验执行器 SHA-256，按同一文件描述符执行。校验、隔离或执行失败即停止，不回退重跑。`build.json` 的 `executor` 记录制品身份和请求的隔离类型。
+指定 `--lxc-exec` 后，mei 将工具探测和配方动作交给官方执行器，使用 `containment = "process"`。本次验证的 Linux 后端由 MXC 自行调用 Bubblewrap，构建机仍需安装 `bwrap`。mei 不再创建外层沙箱。每次启动都校验执行器 SHA-256，按同一文件描述符执行。校验、隔离或执行失败即停止，不回退重跑。`build.json` 的 `executor` 记录制品身份和请求的隔离类型。
 
 **配方使用相对路径或环境变量。** 默认后端保留 `/work`、`/inputs` 和 `/home/build`。MXC 对本次构建的真实目录授权，`MEI_WORK`、`MEI_INPUTS` 和 `HOME` 的值随构建变化。请勿把临时绝对路径写进制品。以 `cwd = "main"` 为例，参数 `../recipe/patches/fix` 可直接读取只读补丁。脚本也可用 `Path(os.environ["MEI_INPUTS"]) / "main"` 读取输入快照。`argv` 中的变量名按字面量传递，mei 不替换参数中的路径或展开变量。
 
@@ -68,6 +70,25 @@ Linux 启动器先绑定父进程退出信号并核对调用方 PID，再原位�
 MEI_TEST_LXC_EXEC=/opt/mxc/1.3.0/lxc-exec uv run --locked pytest -o addopts= \
   tests/test_recipe_build.py tests/test_recipe_mxc.py -k 'not offline_observer_twice'
 ```
+
+#### Windows x64 原生动作
+
+在非提权交互用户会话中准备 [Microsoft MXC 1.3.0](https://github.com/microsoft/mxc/releases/tag/v1.3.0) 的 `x64/wxc-exec.exe`。宿主需支持原生 ProcessContainer。配方须声明 `windows-x86_64` 目标。仅声明 Linux 的配方不会自动转换。两个执行器选项互斥，执行失败不会改用宿主裸跑。
+
+将配方声明的工具放在专用目录，确保 `PATH` 能直接找到对应的 `.exe` 和配套运行文件。例如使用 `python3.15` 的配方需要可用的 `python3.15.exe`。工具目录会被授予只读权限，避免放入凭据和其他项目。用预先准备的独立缓存副本离线构建。以下路径仅为示例，按实际依赖选择变量。
+
+```powershell
+$env:PATH = "C:\build\tools;" + $env:PATH
+$env:UV_CACHE_DIR = "C:\build\cache\uv"
+$env:pnpm_config_store_dir = "C:\build\cache\pnpm"
+$env:pnpm_config_cache_dir = "C:\build\cache\meta"
+mei recipe build .\project --wxc-exec C:\build\mxc\wxc-exec.exe --out .\result
+```
+
+- 每次探测和动作都校验执行文件副本的 SHA-256。通过 `processcontainer` 运行，允许容器内使用 Win32k，隔离桌面，禁用剪贴板、输入注入和桌面控制。拒绝入站、出站及宿主回环。工具环境由 mei 显式构造。
+- 临时盘符指向本次构建根，避免工具向上查找配置时访问宿主盘根。保留一个可用盘符（M 到 Z）。配方使用相对路径、`MEI_WORK` 和 `MEI_INPUTS`，不依赖盘符。来源副本、临时用户目录及显式选择的依赖缓存可写。未提供缓存时只用临时目录。pnpm 使用平铺依赖布局和文件复制，构建工具可能把不同的路径写入制品。
+- 每次执行使用独立的 Windows Job Object。监督进程绑定 Job 和盘符后等待 mei 确认。管道断开、超时和输出超限均结束本次执行并尝试撤销盘符。强制终止整个监督链可能残留映射或临时文件。此功能只用于受信任的配方。
+- 在源码仓中将 `MEI_TEST_WXC_EXEC` 设置为同一个官方执行器的绝对路径后，运行 `uv run --locked python tests/test_recipe_wxc.py`。需要 `python3.15.exe`。该环境变量不影响普通构建。
 
 ## 写入归档与独立验包
 

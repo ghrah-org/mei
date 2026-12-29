@@ -4,6 +4,7 @@
 import os
 import shutil
 import sys
+from functools import partial
 from pathlib import Path
 
 from mei.build import sha256_file
@@ -69,7 +70,7 @@ def _caches(programs: dict[str, Path]) -> dict[str, Path]:
 
 def _bubblewrap(base: Path, programs: dict[str, Path], caches: dict[str, Path]) -> list[str]:
     if sys.platform != "linux":
-        raise BuildError("离线原生动作目前需要 Linux 的 bubblewrap")
+        raise BuildError("默认原生动作需要 Linux 的 bubblewrap，Windows 请显式指定 --wxc-exec")
     cmd = [
         str(_program("bwrap")),
         "--unshare-net",
@@ -135,33 +136,47 @@ def _patches(cwd: str, args: list[str], base: Path, work: Path) -> list[dict]:
 
 
 def execute_actions(
-    recipe: Recipe, base: Path, *, lxc_exec: Path | None = None
+    recipe: Recipe, base: Path, *, lxc_exec: Path | None = None, wxc_exec: Path | None = None
 ) -> tuple[dict, list[dict]]:
     """核对全部工具，再依次执行动作。失败立即中断，回执不保存环境值。"""
     if not recipe.tools and not recipe.actions:
         return {}, []
     programs = {name: _program(name) for name in recipe.tools}
-    caches = _caches(programs)
-    path = dict.fromkeys([*(str(p.parent) for p in programs.values()), "/usr/bin", "/bin"])
-    if lxc_exec is None:
-        sandbox = _bubblewrap(base, programs, caches)
-        paths = {
-            "HOME": "/home/build",
-            "MEI_WORK": "/work",
-            "MEI_INPUTS": "/inputs",
-            "pnpm_config_store_dir": "/home/build/.local/share/pnpm/store",
-        }
+    mxc = None
+    if wxc_exec is not None:
+        from mei.recipe_wxc import prepare_wxc, run_wxc
+
+        filesystem, paths = prepare_wxc(base, programs)
+        mxc = partial(run_wxc, wxc_exec, base, filesystem)
     else:
-        from mei.recipe_mxc import prepare_mxc, run_lxc
+        caches = _caches(programs)
+        if lxc_exec is None:
+            sandbox = _bubblewrap(base, programs, caches)
+            paths = {
+                "HOME": "/home/build",
+                "MEI_WORK": "/work",
+                "MEI_INPUTS": "/inputs",
+                "pnpm_config_store_dir": "/home/build/.local/share/pnpm/store",
+            }
+        else:
+            from mei.recipe_mxc import prepare_mxc, run_lxc
 
-        filesystem, paths = prepare_mxc(base, programs, caches)
+            filesystem, paths = prepare_mxc(base, programs, caches)
+            mxc = partial(run_lxc, lxc_exec, base, filesystem)
 
-    env = {**_FIXED, **paths, "PATH": os.pathsep.join(path), "MEI_TARGET": recipe.target}
+        directories = dict.fromkeys(
+            [*(str(p.parent) for p in programs.values()), "/usr/bin", "/bin"]
+        )
+        paths["PATH"] = os.pathsep.join(directories)
+
+    env = {**_FIXED, **paths, "MEI_TARGET": recipe.target}
     work = Path(paths["MEI_WORK"])
 
+    protected = {key.upper() for key in env} if wxc_exec else env.keys()
     for name, action in recipe.actions.items():
         extra = action.get("env", {})
-        if forbidden := env.keys() & extra.keys():
+        names = {key.upper() for key in extra} if wxc_exec else extra.keys()
+        if forbidden := protected & names:
             raise BuildError(f"actions.{name}.env 覆盖受保护变量 {sorted(forbidden)}")
 
     def run(
@@ -173,18 +188,8 @@ def execute_actions(
         limit: int = 1048576,
     ) -> str:
         cwd = str(work / cwd)
-        if lxc_exec is not None:
-            return run_lxc(
-                lxc_exec,
-                base,
-                filesystem,
-                argv,
-                cwd=cwd,
-                env=env | extra,
-                timeout=timeout,
-                label=label,
-                limit=limit,
-            )
+        if mxc is not None:
+            return mxc(argv, cwd=cwd, env=env | extra, timeout=timeout, label=label, limit=limit)
         overrides = [v for k, value in extra.items() for v in ("--setenv", k, value)]
         cmd = [*sandbox, *overrides, "--chdir", cwd, "--", *argv]
         return run_bounded(cmd, env=env, timeout=timeout, label=label, limit=limit)
