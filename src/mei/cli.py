@@ -282,12 +282,19 @@ def _register_recipe(groups: argparse._SubParsersAction) -> None:
         if action == "build":
             executor = cmd.add_mutually_exclusive_group()
             executor.add_argument(
-                "--lxc-exec", type=Path, help="显式使用 MXC 1.3.0 官方 Linux x64 执行器的绝对路径"
+                "--bubblewrap",
+                action="store_true",
+                help="仅 Linux，显式使用旧版 Bubblewrap 挂载布局",
+            )
+            executor.add_argument(
+                "--lxc-exec",
+                type=Path,
+                help="Linux x64 官方执行器绝对路径（默认从 PATH 查找 lxc-exec）",
             )
             executor.add_argument(
                 "--wxc-exec",
                 type=Path,
-                help="显式使用 MXC 1.3.0 Windows x64 官方执行器绝对路径，采用容器隔离桌面",
+                help="Windows x64 执行器绝对路径（默认查找 PATH 中的 wxc-exec.exe，隔离桌面）",
             )
             cmd.add_argument(
                 "--development", action="store_true", help="包含本地选区改动，标记为开发快照"
@@ -321,6 +328,7 @@ def _recipe(args: argparse.Namespace) -> int:
             development=args.development,
             lxc_exec=args.lxc_exec,
             wxc_exec=args.wxc_exec,
+            bubblewrap=args.bubblewrap,
         )
     else:
         result = stage_static(recipe, args.out, prebuilt=args.prebuilt)

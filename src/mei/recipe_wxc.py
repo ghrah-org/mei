@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""用官方 Windows ProcessContainer 执行配方。仅在显式选择时启用。"""
+"""用官方 Windows ProcessContainer 执行配方。"""
 
 import ctypes
 import hashlib

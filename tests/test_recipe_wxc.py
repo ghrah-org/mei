@@ -140,10 +140,14 @@ class WindowsBuildTests(unittest.TestCase):
         self.out = self.root / "out"
         self.drives = ctypes.windll.kernel32.GetLogicalDrives()
 
-    def start(self, code, timeout=10, extra=""):
+    def start(self, code, timeout=10, extra="", *, automatic=False):
         recipe = _RECIPE.replace("TIMEOUT", str(timeout) + extra)
         (self.root / "ghrah/recipe.toml").write_text(recipe, encoding="utf8")
         (self.root / "check.py").write_text(code, encoding="utf8")
+        exe = Path(os.environ["MEI_TEST_WXC_EXEC"])
+        env = dict(os.environ, MEI_PARENT_TEST="hidden")
+        if automatic:
+            env["PATH"] = str(exe.parent) + os.pathsep + env["PATH"]
         p = subprocess.Popen(
             [
                 sys.executable,
@@ -156,12 +160,11 @@ class WindowsBuildTests(unittest.TestCase):
                 "--out",
                 self.out,
                 "--development",
-                "--wxc-exec",
-                os.environ["MEI_TEST_WXC_EXEC"],
+                *([] if automatic else ["--wxc-exec", exe]),
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            env=dict(os.environ, MEI_PARENT_TEST="hidden"),
+            env=env,
         )
         self.addCleanup(p.stdout.close)
         self.addCleanup(p.wait, timeout=8)
@@ -169,7 +172,7 @@ class WindowsBuildTests(unittest.TestCase):
         return p
 
     def test_success(self):
-        p = self.start(_ACCESS)
+        p = self.start(_ACCESS, automatic=True)
         log = p.communicate(timeout=25)[0]
         self.assertEqual(p.returncode, 0, log)
         self.assertEqual((self.out / "stage/share/result").read_text(), "built")

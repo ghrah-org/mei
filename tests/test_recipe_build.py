@@ -179,7 +179,9 @@ def run(project, tmp_path, extra, executor=None):
     (project / "ghrah/recipe.toml").write_text(BASE + extra)
     out = tmp_path / "out"
     out.mkdir(exist_ok=True)
-    build_recipe(load_recipe(project), out, development=True, lxc_exec=executor)
+    build_recipe(
+        load_recipe(project), out, development=True, lxc_exec=executor, bubblewrap=executor is None
+    )
     return out
 
 
@@ -368,7 +370,7 @@ def test_offline_observer_twice(tmp_path, executor):
     for index in range(2):
         out = tmp_path / str(index)
         out.mkdir()
-        result = build_recipe(recipe, out, lxc_exec=executor)
+        result = build_recipe(recipe, out, lxc_exec=executor, bubblewrap=executor is None)
         report = receipt(out)
         assert [a["name"] for a in report["actions"]] == [
             "install-web",

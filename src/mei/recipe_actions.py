@@ -70,7 +70,7 @@ def _caches(programs: dict[str, Path]) -> dict[str, Path]:
 
 def _bubblewrap(base: Path, programs: dict[str, Path], caches: dict[str, Path]) -> list[str]:
     if sys.platform != "linux":
-        raise BuildError("默认原生动作需要 Linux 的 bubblewrap，Windows 请显式指定 --wxc-exec")
+        raise BuildError("旧版 Bubblewrap 后端仅支持 Linux")
     cmd = [
         str(_program("bwrap")),
         "--unshare-net",
@@ -135,35 +135,66 @@ def _patches(cwd: str, args: list[str], base: Path, work: Path) -> list[dict]:
     return found
 
 
-def execute_actions(
-    recipe: Recipe, base: Path, *, lxc_exec: Path | None = None, wxc_exec: Path | None = None
-) -> tuple[dict, list[dict]]:
-    """核对全部工具，再依次执行动作。失败立即中断，回执不保存环境值。"""
-    if not recipe.tools and not recipe.actions:
-        return {}, []
-    programs = {name: _program(name) for name in recipe.tools}
-    mxc = None
-    if wxc_exec is not None:
-        from mei.recipe_wxc import prepare_wxc, run_wxc
-
-        filesystem, paths = prepare_wxc(base, programs)
-        mxc = partial(run_wxc, wxc_exec, base, filesystem)
+def _mxc_path(host: str, lxc_exec: Path | None, wxc_exec: Path | None) -> Path:
+    """锁定本次构建的官方执行器路径。每次执行前由对应平台核验二进制。"""
+    if host == "linux-x86_64" and wxc_exec is None:
+        name, option, explicit = "lxc-exec", "--lxc-exec", lxc_exec
+    elif host == "windows-x86_64" and lxc_exec is None:
+        name, option, explicit = "wxc-exec.exe", "--wxc-exec", wxc_exec
     else:
-        caches = _caches(programs)
-        if lxc_exec is None:
-            sandbox = _bubblewrap(base, programs, caches)
-            paths = {
-                "HOME": "/home/build",
-                "MEI_WORK": "/work",
-                "MEI_INPUTS": "/inputs",
-                "pnpm_config_store_dir": "/home/build/.local/share/pnpm/store",
-            }
+        raise BuildError(
+            f"当前宿主 {host} 不支持所选 MXC 执行器，需要 Linux x64 或 Windows x64 对应制品"
+        )
+    if explicit is not None:
+        if not explicit.is_absolute():
+            raise BuildError(f"{option} 需要绝对路径")
+        return explicit
+    found = shutil.which(name)
+    if not found:
+        raise BuildError(
+            f"未找到 MXC 1.3.0 官方执行器 {name}，请加入 PATH 或用 {option} 指定绝对路径"
+        )
+    return Path(found).absolute()
+
+
+def execute_actions(
+    recipe: Recipe,
+    base: Path,
+    *,
+    host: str,
+    lxc_exec: Path | None = None,
+    wxc_exec: Path | None = None,
+    bubblewrap: bool = False,
+) -> tuple[dict, list[dict], dict[str, str] | None]:
+    """工具探测、全部动作和回执共用一次后端选择，失败不切换后端。"""
+    if not recipe.tools and not recipe.actions:
+        return {}, [], None
+    programs = {name: _program(name) for name in recipe.tools}
+    if bubblewrap:
+        sandbox = _bubblewrap(base, programs, _caches(programs))
+        paths = {
+            "HOME": "/home/build",
+            "MEI_WORK": "/work",
+            "MEI_INPUTS": "/inputs",
+            "pnpm_config_store_dir": "/home/build/.local/share/pnpm/store",
+        }
+        mxc = None
+        executor = None
+    else:
+        executable = _mxc_path(host, lxc_exec, wxc_exec)
+        if host == "windows-x86_64":
+            from mei.recipe_wxc import executor_receipt, prepare_wxc, run_wxc
+
+            filesystem, paths = prepare_wxc(base, programs)
+            mxc = partial(run_wxc, executable, base, filesystem)
         else:
-            from mei.recipe_mxc import prepare_mxc, run_lxc
+            from mei.recipe_mxc import executor_receipt, prepare_mxc, run_lxc
 
-            filesystem, paths = prepare_mxc(base, programs, caches)
-            mxc = partial(run_lxc, lxc_exec, base, filesystem)
+            filesystem, paths = prepare_mxc(base, programs, _caches(programs))
+            mxc = partial(run_lxc, executable, base, filesystem)
+        executor = executor_receipt()
 
+    if host.startswith("linux-"):
         directories = dict.fromkeys(
             [*(str(p.parent) for p in programs.values()), "/usr/bin", "/bin"]
         )
@@ -172,10 +203,11 @@ def execute_actions(
     env = {**_FIXED, **paths, "MEI_TARGET": recipe.target}
     work = Path(paths["MEI_WORK"])
 
-    protected = {key.upper() for key in env} if wxc_exec else env.keys()
+    windows = host.startswith("windows-")
+    protected = {key.upper() for key in env} if windows else env.keys()
     for name, action in recipe.actions.items():
         extra = action.get("env", {})
-        names = {key.upper() for key in extra} if wxc_exec else extra.keys()
+        names = {key.upper() for key in extra} if windows else extra.keys()
         if forbidden := protected & names:
             raise BuildError(f"actions.{name}.env 覆盖受保护变量 {sorted(forbidden)}")
 
@@ -237,4 +269,4 @@ def execute_actions(
                 "timeout_seconds": timeout,
             }
         )
-    return tools, actions
+    return tools, actions, executor

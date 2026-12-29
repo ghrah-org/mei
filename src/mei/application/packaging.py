@@ -110,19 +110,22 @@ def build_recipe(
     development: bool = False,
     lxc_exec: Path | None = None,
     wxc_exec: Path | None = None,
+    bubblewrap: bool = False,
 ) -> dict:
     """从离线来源构建并一次交付候选包和外部回执。"""
     out = out.expanduser().absolute()
     try:
-        if lxc_exec is not None and wxc_exec is not None:
-            raise BuildError("不能同时指定 lxc-exec 和 wxc-exec")
+        if sum((lxc_exec is not None, wxc_exec is not None, bubblewrap)) > 1:
+            raise BuildError("--lxc-exec、--wxc-exec 和 --bubblewrap 互斥")
         _destination(out)
         host = native_platform(recipe.target)
         out.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".mei-build-", dir=out.parent) as temp:
             base = Path(temp)
             locked, sources = lock_inputs(recipe, base, development=development)
-            tools, actions = execute_actions(locked, base, lxc_exec=lxc_exec, wxc_exec=wxc_exec)
+            tools, actions, executor = execute_actions(
+                locked, base, host=host, lxc_exec=lxc_exec, wxc_exec=wxc_exec, bubblewrap=bubblewrap
+            )
             inputs = collect_files(locked, work=base / "work")
             tree = base / "result"
             result = _project(locked, inputs, tree, out)
@@ -145,14 +148,8 @@ def build_recipe(
                     for name in recipe.packages
                 },
             }
-            if lxc_exec is not None and tools:
-                from mei.recipe_mxc import executor_receipt
-
-                receipt["executor"] = executor_receipt()
-            elif wxc_exec is not None and tools:
-                from mei.recipe_wxc import executor_receipt
-
-                receipt["executor"] = executor_receipt()
+            if executor is not None:
+                receipt["executor"] = executor
             (tree / "build.json").write_text(
                 json.dumps(receipt, sort_keys=True, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
