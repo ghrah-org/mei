@@ -103,7 +103,9 @@ def _project(recipe: Recipe, inputs: dict, tree: Path, out: Path) -> dict:
     }
 
 
-def build_recipe(recipe: Recipe, out: Path, *, development: bool = False) -> dict:
+def build_recipe(
+    recipe: Recipe, out: Path, *, development: bool = False, lxc_exec: Path | None = None
+) -> dict:
     """从离线来源构建并一次交付候选包和外部回执。"""
     out = out.expanduser().absolute()
     try:
@@ -113,7 +115,7 @@ def build_recipe(recipe: Recipe, out: Path, *, development: bool = False) -> dic
         with TemporaryDirectory(prefix=".mei-build-", dir=out.parent) as temp:
             base = Path(temp)
             locked, sources = lock_inputs(recipe, base, development=development)
-            tools, actions = execute_actions(locked, base)
+            tools, actions = execute_actions(locked, base, lxc_exec=lxc_exec)
             inputs = collect_files(locked, work=base / "work")
             tree = base / "result"
             result = _project(locked, inputs, tree, out)
@@ -136,6 +138,10 @@ def build_recipe(recipe: Recipe, out: Path, *, development: bool = False) -> dic
                     for name in recipe.packages
                 },
             }
+            if lxc_exec is not None and tools:
+                from mei.recipe_mxc import executor_receipt
+
+                receipt["executor"] = executor_receipt()
             (tree / "build.json").write_text(
                 json.dumps(receipt, sort_keys=True, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",

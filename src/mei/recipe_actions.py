@@ -2,7 +2,6 @@
 """按已排定的动作顺序离线运行。只挂载系统工具、缓存和本次构建目录。"""
 
 import os
-import posixpath
 import shutil
 import sys
 from pathlib import Path
@@ -18,7 +17,6 @@ from mei.staging import _locate
 
 MAX_SECONDS = 600
 _FIXED = {
-    "HOME": "/home/build",
     "TMPDIR": "/tmp",
     "LANG": "C.UTF-8",
     "TZ": "UTC",
@@ -29,12 +27,9 @@ _FIXED = {
     "UV_PYTHON_DOWNLOADS": "never",
     "PIP_NO_INDEX": "1",
     "npm_config_offline": "true",
-    "pnpm_config_store_dir": "/home/build/.local/share/pnpm/store",
     "pnpm_config_package_import_method": "copy",
     "CARGO_NET_OFFLINE": "true",
     "GIT_TERMINAL_PROMPT": "0",
-    "MEI_WORK": "/work",
-    "MEI_INPUTS": "/inputs",
 }
 
 
@@ -53,7 +48,26 @@ def _program(name: str) -> Path:
     return Path(result).absolute()
 
 
-def _sandbox(base: Path, programs: dict[str, Path]) -> list[str]:
+def _caches(programs: dict[str, Path]) -> dict[str, Path]:
+    # 包管理工具的本地缓存需要加锁。既不转发用户配置，也不挂载原始工程。
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    mounts = {}
+    if "uv" in programs:
+        mounts[".cache/uv"] = Path(os.environ.get("UV_CACHE_DIR", cache / "uv"))
+    if "pnpm" in programs:
+        pnpm = Path(os.environ.get("PNPM_HOME", data / "pnpm"))
+        mounts.update(
+            {
+                ".cache/pnpm": cache / "pnpm",
+                ".local/share/pnpm/store": pnpm / "store",
+                ".local/share/pnpm/package-manager-store": pnpm / "package-manager-store",
+            }
+        )
+    return {k: p.resolve() for k, p in mounts.items() if p.is_dir()}
+
+
+def _bubblewrap(base: Path, programs: dict[str, Path], caches: dict[str, Path]) -> list[str]:
     if sys.platform != "linux":
         raise BuildError("离线原生动作目前需要 Linux 的 bubblewrap")
     cmd = [
@@ -86,32 +100,17 @@ def _sandbox(base: Path, programs: dict[str, Path]) -> list[str]:
         if binary.name.startswith("python") and binary.parent.name == "bin":
             prefix = str(binary.parent.parent)
             cmd.extend(["--ro-bind", prefix, prefix])
-            if binary != path:
+            # 前缀内已有 python3 -> python3.15 等相对链接，不能在只读挂载上重建。
+            if not path.is_relative_to(prefix):
                 cmd.extend(["--symlink", str(binary), str(path)])
         else:
             cmd.extend(["--ro-bind", str(binary), str(path)])
     home = base / "home"
     home.mkdir()
     cmd.extend(["--bind", str(home), "/home/build"])
-    # 包管理工具的本地缓存需要加锁。既不转发用户配置，也不挂载原始工程。
-    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
-    mounts = {}
-    if "uv" in programs:
-        mounts[".cache/uv"] = Path(os.environ.get("UV_CACHE_DIR", cache / "uv"))
-    if "pnpm" in programs:
-        pnpm = Path(os.environ.get("PNPM_HOME", data / "pnpm"))
-        mounts.update(
-            {
-                ".cache/pnpm": cache / "pnpm",
-                ".local/share/pnpm/store": pnpm / "store",
-                ".local/share/pnpm/package-manager-store": pnpm / "package-manager-store",
-            }
-        )
-    for name, location in mounts.items():
-        if location.is_dir():
-            (home / name).mkdir(parents=True, exist_ok=True)
-            cmd.extend(["--bind", str(location.resolve()), "/home/build/" + name])
+    for name, location in caches.items():
+        (home / name).mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--bind", str(location), "/home/build/" + name])
     cmd.extend(
         ["--ro-bind", str(base / "inputs"), "/inputs", "--ro-bind", str(base / "work"), "/work"]
     )
@@ -122,38 +121,80 @@ def _sandbox(base: Path, programs: dict[str, Path]) -> list[str]:
     return cmd
 
 
-def _patches(cwd: str, args: list[str], base: Path) -> list[dict]:
+def _patches(cwd: str, args: list[str], base: Path, work: Path) -> list[dict]:
     """按参数顺序记录准备动作直接引用的配方补丁。"""
     found = []
     for arg in args:
-        path = posixpath.normpath(posixpath.join("/work", cwd, arg))
-        if path.startswith("/work/recipe/patches/"):
-            relative = path.removeprefix("/work/recipe/")
+        path = Path(os.path.normpath(work / cwd / arg))
+        if path.is_relative_to(work / "recipe/patches"):
+            relative = path.relative_to(work / "recipe").as_posix()
             file = base / "inputs/recipe" / relative
             if file.is_file():
                 found.append({"path": relative, "sha256": sha256_file(file)})
     return found
 
 
-def execute_actions(recipe: Recipe, base: Path) -> tuple[dict, list[dict]]:
+def execute_actions(
+    recipe: Recipe, base: Path, *, lxc_exec: Path | None = None
+) -> tuple[dict, list[dict]]:
     """核对全部工具，再依次执行动作。失败立即中断，回执不保存环境值。"""
     if not recipe.tools and not recipe.actions:
         return {}, []
     programs = {name: _program(name) for name in recipe.tools}
-    sandbox = _sandbox(base, programs)
+    caches = _caches(programs)
     path = dict.fromkeys([*(str(p.parent) for p in programs.values()), "/usr/bin", "/bin"])
-    env = {**_FIXED, "PATH": os.pathsep.join(path), "MEI_TARGET": recipe.target}
+    if lxc_exec is None:
+        sandbox = _bubblewrap(base, programs, caches)
+        paths = {
+            "HOME": "/home/build",
+            "MEI_WORK": "/work",
+            "MEI_INPUTS": "/inputs",
+            "pnpm_config_store_dir": "/home/build/.local/share/pnpm/store",
+        }
+    else:
+        from mei.recipe_mxc import prepare_mxc, run_lxc
+
+        filesystem, paths = prepare_mxc(base, programs, caches)
+
+    env = {**_FIXED, **paths, "PATH": os.pathsep.join(path), "MEI_TARGET": recipe.target}
+    work = Path(paths["MEI_WORK"])
+
     for name, action in recipe.actions.items():
         extra = action.get("env", {})
         if forbidden := env.keys() & extra.keys():
             raise BuildError(f"actions.{name}.env 覆盖受保护变量 {sorted(forbidden)}")
+
+    def run(
+        argv: list[str],
+        cwd: str,
+        label: str,
+        timeout: int,
+        extra: dict[str, str],
+        limit: int = 1048576,
+    ) -> str:
+        cwd = str(work / cwd)
+        if lxc_exec is not None:
+            return run_lxc(
+                lxc_exec,
+                base,
+                filesystem,
+                argv,
+                cwd=cwd,
+                env=env | extra,
+                timeout=timeout,
+                label=label,
+                limit=limit,
+            )
+        overrides = [v for k, value in extra.items() for v in ("--setenv", k, value)]
+        cmd = [*sandbox, *overrides, "--chdir", cwd, "--", *argv]
+        return run_bounded(cmd, env=env, timeout=timeout, label=label, limit=limit)
+
     tools = {}
     for name, program in programs.items():
         cwd = next(
             (a["cwd"].split("/")[0] for a in recipe.actions.values() if a["argv"][0] == name), "."
         )
-        cmd = [*sandbox, "--chdir", "/work/" + cwd, "--", str(program), "--version"]
-        text = run_bounded(cmd, env=env, timeout=30, label=f"工具 {name}", limit=65536)
+        text = run([str(program), "--version"], cwd, f"工具 {name}", 30, {}, 65536)
         if not text.strip():
             raise BuildError(f"无法确定工具版本 {name}")
         tools[name] = {
@@ -173,11 +214,13 @@ def execute_actions(recipe: Recipe, base: Path) -> tuple[dict, list[dict]]:
             raise BuildError(f"actions.{name}.cwd 无效 {cwd} {exc}") from exc
         tool, *args = action["argv"]
         timeout = min(action.get("timeout_seconds", MAX_SECONDS), MAX_SECONDS)
-        overrides = [
-            v for k, value in action.get("env", {}).items() for v in ("--setenv", k, value)
-        ]
-        cmd = [*sandbox, *overrides, "--chdir", "/work/" + cwd, "--", str(programs[tool]), *args]
-        run_bounded(cmd, env=env, timeout=timeout, label=f"actions.{name} ({tool})")
+        run(
+            [str(programs[tool]), *args],
+            cwd,
+            f"actions.{name} ({tool})",
+            timeout,
+            action.get("env", {}),
+        )
         actions.append(
             {
                 "name": name,
@@ -185,7 +228,7 @@ def execute_actions(recipe: Recipe, base: Path) -> tuple[dict, list[dict]]:
                 "cwd": cwd,
                 "tool": tool,
                 "argv_sha256": input_digest(action["argv"]),
-                "patches": _patches(cwd, args, base) if action["phase"] == "prepare" else [],
+                "patches": _patches(cwd, args, base, work) if action["phase"] == "prepare" else [],
                 "timeout_seconds": timeout,
             }
         )

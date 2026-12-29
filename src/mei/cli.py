@@ -281,6 +281,9 @@ def _register_recipe(groups: argparse._SubParsersAction) -> None:
             cmd.add_argument("--out", type=Path, required=True, help="新目录或空目录")
         if action == "build":
             cmd.add_argument(
+                "--lxc-exec", type=Path, help="显式使用 MXC 1.3.0 官方 Linux x64 执行器的绝对路径"
+            )
+            cmd.add_argument(
                 "--development", action="store_true", help="包含本地选区改动，标记为开发快照"
             )
         if action == "stage":
@@ -306,7 +309,9 @@ def _recipe(args: argparse.Namespace) -> int:
     if args.recipe_action == "plan":
         result = plan_recipe(recipe)
     elif args.recipe_action == "build":
-        result = build_recipe(recipe, args.out, development=args.development)
+        result = build_recipe(
+            recipe, args.out, development=args.development, lxc_exec=args.lxc_exec
+        )
     else:
         result = stage_static(recipe, args.out, prebuilt=args.prebuilt)
     if args.json:

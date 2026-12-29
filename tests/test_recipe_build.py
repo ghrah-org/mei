@@ -3,6 +3,7 @@
 
 import json
 import os
+import platform
 import subprocess
 import sys
 import zipfile
@@ -164,17 +165,46 @@ timeout_seconds={timeout}
 """
 
 
-def run(project, tmp_path, extra):
+@pytest.fixture(params=["bubblewrap", "lxc-exec"])
+def executor(request, monkeypatch):
+    if request.param == "bubblewrap":
+        return None
+    if "MEI_TEST_LXC_EXEC" not in os.environ:
+        pytest.skip("需提供官方 MEI_TEST_LXC_EXEC")
+    monkeypatch.setattr("mei.recipe_actions._bubblewrap", lambda *_: pytest.fail("重复隔离"))
+    return Path(os.environ["MEI_TEST_LXC_EXEC"])
+
+
+def run(project, tmp_path, extra, executor=None):
     (project / "ghrah/recipe.toml").write_text(BASE + extra)
     out = tmp_path / "out"
     out.mkdir(exist_ok=True)
-    build_recipe(load_recipe(project), out, development=True)
+    build_recipe(load_recipe(project), out, development=True, lxc_exec=executor)
     return out
 
 
 def test_missing_tool(project, tmp_path):
     with pytest.raises(BuildError, match="缺少工具"):
         run(project, tmp_path, action("").replace("python3", "nonexistent-tool-for-test"))
+
+
+@pytest.mark.skipif(platform.machine() != "x86_64", reason="MXC Linux x64")
+def test_mxc_rejects_unknown_binary_before_launch(project, tmp_path, monkeypatch):
+    monkeypatch.setattr("mei.recipe_actions._bubblewrap", lambda *_: pytest.fail("不应回退"))
+    monkeypatch.setattr("mei.recipe_mxc.run_bounded", lambda *a, **kw: pytest.fail("不应启动"))
+    fake = tmp_path / "lxc-exec"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o700)
+    with pytest.raises(BuildError, match="摘要不符"):
+        run(project, tmp_path, action("pass"), fake)
+    assert not list((tmp_path / "out").iterdir())
+
+
+def test_no_actions_need_no_executor(project, tmp_path):
+    out = tmp_path / "out"
+    args = ["recipe", "build", str(project), "--out", str(out), "--lxc-exec"]
+    assert main([*args, str(tmp_path / "absent")]) == 0
+    assert "executor" not in receipt(out)
 
 
 def test_foreign_target(project, tmp_path):
@@ -184,7 +214,37 @@ def test_foreign_target(project, tmp_path):
 
 
 @pytest.mark.integration
-def test_read_only_inputs_actions_and_checks(project, tmp_path, monkeypatch):
+def test_recipe_cwd_and_roots(project, tmp_path, executor):
+    code = """
+import os
+from pathlib import Path
+work = Path(os.environ["MEI_WORK"])
+inputs = Path(os.environ["MEI_INPUTS"])
+home = Path(os.environ["HOME"])
+assert Path.cwd() == work / "recipe"
+assert Path("../main/src/data").read_text() == "one"
+assert Path("recipe.toml").samefile(inputs / "recipe/recipe.toml")
+"""
+    if executor:
+        code += """
+assert work.parent == home.parent == inputs.parent
+assert work.parent.name.startswith(".mei-build-")
+assert not (work.parent.parent / "unrelated").exists()
+"""
+    else:
+        code += """
+assert str(work) == "/work"
+assert str(inputs) == "/inputs"
+assert str(home) == "/home/build"
+"""
+    parent = tmp_path / "out dir '中文"
+    parent.mkdir()
+    (parent / "unrelated").touch()
+    run(project, parent, action(code).replace('cwd="main"', 'cwd="recipe"'), executor)
+
+
+@pytest.mark.integration
+def test_read_only_inputs_actions_and_checks(project, tmp_path, monkeypatch, executor):
     monkeypatch.setenv("SECRET_FROM_PARENT", "absent")
     (project / "ghrah/patches").mkdir()
     (project / "ghrah/patches/fix").write_text(" patched")
@@ -193,15 +253,24 @@ def test_read_only_inputs_actions_and_checks(project, tmp_path, monkeypatch):
         tmp_path,
         action(
             """
-import os,sys
+import errno,os,sys
 from pathlib import Path
 assert sys.argv[1]=="$HOME; literal"
 assert "SECRET_FROM_PARENT" not in os.environ
 assert os.environ["MEI_TARGET"]=="linux-x86_64"
 assert os.environ["CUSTOM"]=="ok"
-for path in ["/inputs/main/src/data","/work/recipe/recipe.toml"]:
+work=Path(os.environ["MEI_WORK"])
+inputs=Path(os.environ["MEI_INPUTS"])
+home=Path(os.environ["HOME"])
+assert Path.cwd()==work/"main"
+(home/"test").touch()
+assert (inputs/"main/src/data").read_text()=="one"
+assert (work/"recipe/recipe.toml").read_text().startswith('kind="packaging"')
+assert (inputs/"recipe/patches/fix").read_text()==" patched"
+assert (work/"recipe/recipe.toml").samefile(inputs/"recipe/recipe.toml")
+for path in [inputs/"main/src/data",work/"recipe/recipe.toml",work/"extra"]:
     try: Path(path).write_text("bad")
-    except OSError: pass
+    except OSError as exc: assert exc.errno==errno.EROFS
     else: raise AssertionError("writable")
 import socket
 assert all(name=="lo" for _,name in socket.if_nameindex())
@@ -217,8 +286,15 @@ cwd="main/src"
 needs=["task"]
 argv=["python3","-c","assert open('data').read()=='one patched'"]
 """,
+        executor,
     )
     report = receipt(out)
+    if executor:
+        assert report["executor"]["name"] == "lxc-exec"
+        assert report["executor"]["containment"] == "process"
+        assert str(executor) not in (out / "build.json").read_text()
+    else:
+        assert "executor" not in report
     assert [r["name"] for r in report["actions"]] == ["task", "check"]
     assert report["actions"][0]["patches"] == [
         {
@@ -263,9 +339,9 @@ argv=["python3","-c","raise RuntimeError('check failed')"]
         ),
     ],
 )
-def test_atomic_failure(project, tmp_path, spec, message):
+def test_atomic_failure(project, tmp_path, spec, message, executor):
     with pytest.raises(BuildError, match=message):
-        run(project, tmp_path, spec)
+        run(project, tmp_path, spec, executor)
     assert not list((tmp_path / "out").iterdir())
     assert not list(tmp_path.glob(".mei-build-*"))
     assert (project / "src/data").read_text() == "one"
@@ -282,7 +358,7 @@ def test_output_below_source_is_not_an_input(project):
 
 
 @pytest.mark.integration
-def test_offline_observer_twice(tmp_path):
+def test_offline_observer_twice(tmp_path, executor):
     """用显式指定的已提交工程验证实际四动作。"""
     if not os.environ.get("MEI_OBSERVER_PROJECT"):
         pytest.skip("需要 MEI_OBSERVER_PROJECT 指向带配方的固定 Observer 提交")
@@ -292,7 +368,7 @@ def test_offline_observer_twice(tmp_path):
     for index in range(2):
         out = tmp_path / str(index)
         out.mkdir()
-        result = build_recipe(recipe, out)
+        result = build_recipe(recipe, out, lxc_exec=executor)
         report = receipt(out)
         assert [a["name"] for a in report["actions"]] == [
             "install-web",
