@@ -48,6 +48,8 @@ def _check_record(wheel: ZipFile, members: set[str], record: str) -> None:
 def _matches_target(tag: str, target: str) -> bool:
     if tag == "any":
         return True
+    if target == "darwin-arm64":
+        return bool(re.fullmatch(r"macosx_\d+_\d+_(?:arm64|universal2)", tag))
     if target == "windows-x86_64":
         return tag == "win_amd64"
     if target == "linux-x86_64-gnu":

@@ -12,7 +12,7 @@ from mei.errors import MeiError
 from mei.package import inspect_package
 from mei.package_contract import PackageRecord, read_document
 from mei.package_snapshot import InstalledSnapshot, check_transition, verify_index
-from mei.wheel_artifact import verify_wheel
+from mei.wheel_artifact import _matches_target, verify_wheel
 
 
 def encode(value):
@@ -103,6 +103,8 @@ def test_two_outputs():
         ("id", "agent\n"),
         ("version", "1.0.0+rev"),
         ("version", "1.0.0-01"),
+        ("target", "darwin-x86_64"),
+        ("target", "darwin-aarch64"),
         ("target", "linux-amd64"),
         ("target", "windows-x86_64-gnu"),
         ("license", None),
@@ -404,3 +406,13 @@ def test_generic_assets_can_mix_with_abi_specific_backend():
     snapshot["packages"][1] = backend.pin()
     with InstalledSnapshot(encode(snapshot), [records()[0], backend]) as selected:
         assert selected.pins()[WEB]["target"] == "linux-x86_64"
+
+
+def test_apple_silicon_package():
+    target = "darwin-arm64"
+    record = modified(WEB, lambda meta, *_: meta.update(target=target))
+    assert record.metadata()["target"] == target
+    for tag in ("any", "macosx_11_0_arm64", "macosx_10_12_universal2"):
+        assert _matches_target(tag, target)
+    for tag in ("macosx_11_0_x86_64", "manylinux_2_28_aarch64", "win_arm64"):
+        assert not _matches_target(tag, target)
