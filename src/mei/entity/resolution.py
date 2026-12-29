@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from graphlib import CycleError, TopologicalSorter
 
+from mei.entity.revision import revision_text
 from mei.entity.selection import matches, preference, release
 from mei.errors import MeiError
 from mei.native_artifact import incompatibility
@@ -19,7 +20,7 @@ def _violation(owner, selected, *, complete=False):
                 if complete and not conflict:
                     return f"{owner['id']}.requires → 缺少依赖 {rule['id']}"
             elif matches(rule, other, conflict=conflict) == conflict:
-                floor = f" 修订 ≥ {rule['revision']}" if "revision" in rule else ""
+                floor = f" 修订 ≥ {revision_text(rule)}" if "revision" in rule else ""
                 return f"{owner['id']}.{field} → {other['id']} {rule['version']}{floor}"
     return None
 

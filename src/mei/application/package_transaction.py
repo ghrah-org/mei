@@ -14,7 +14,7 @@ from mei.application.package_plan import package_plan
 from mei.errors import MeiError
 from mei.native_artifact import execution_target, incompatibility
 from mei.package_allocation import encode_record
-from mei.package_contract import IDENTITY, digest, read_document
+from mei.package_contract import digest, read_document
 from mei.package_snapshot import InstalledSnapshot, check_transition
 
 
@@ -42,13 +42,7 @@ def _host(target):
 
 def _preflight(db, report, sources):
     _host(report["target"])
-    for row in sources.by_hash.values():
-        key = tuple(row[k] for k in IDENTITY)
-        prior = db.execute(
-            "SELECT sha FROM identities WHERE id=? AND version=? AND revision=? AND target=?", key
-        ).fetchone()
-        if prior and prior[0] != row["sha256"]:
-            raise MeiError(f"禁止与历史身份同号重发 {key}")
+    store.check_identities(db, sources.by_hash.values())
 
 
 def _prepare(root, db, operation, report, sources, before, slots):
@@ -116,11 +110,7 @@ def _publish(db, operation, document, slots, result):
     """唯一发布点。保留上一修订，过期对象在提交后按引用清理。"""
     rev = document["revision"]
     if result["applied"]:
-        for pin in document["packages"]:
-            db.execute(
-                "INSERT OR IGNORE INTO identities VALUES(?,?,?,?,?)",
-                (*[pin[k] for k in IDENTITY], pin["sha256"]),
-            )
+        store.remember_identities(db, document["packages"])
         db.execute(
             "INSERT INTO revisions VALUES(?,?,?,?)",
             (rev, json.dumps(document), json.dumps(slots), json.dumps(result["reasons"])),

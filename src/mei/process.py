@@ -47,7 +47,13 @@ def run_command(
 
 
 def run_bounded(
-    cmd: list[str], *, env: dict[str, str], timeout: int, label: str, limit: int = 1048576
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout: int,
+    label: str,
+    limit: int = 1048576,
+    pass_fds: tuple[int, ...] = (),
 ) -> str:
     """合并输出流，超时或超量即终止整个原生进程组。"""
     import selectors
@@ -59,6 +65,7 @@ def run_bounded(
         cmd,
         env=env,
         stdin=subprocess.DEVNULL,
+        pass_fds=pass_fds,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,

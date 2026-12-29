@@ -3,16 +3,20 @@
 
 import json
 import os
+import platform
+import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
 
 import pytest
+from packaging_samples import BACKEND, ROOT, WEB
 
 from mei.application.packaging import build_recipe
 from mei.cli import main
-from mei.errors import BuildError
+from mei.errors import BuildError, MeiError
+from mei.index import build_index
 from mei.recipe import load_recipe
 
 BASE = """kind="packaging"
@@ -90,9 +94,82 @@ def test_release_and_snapshot(project, tmp_path, capsys):
     with pytest.raises(BuildError, match="example.lock"):
         build_recipe(load_recipe(project), other)
     assert not other.exists()
-    build_recipe(load_recipe(project), other, development=True)
+    preview = build_recipe(load_recipe(project), other, development=True)
+    assert "development_revision" not in preview["packages"]["demo"]["record"]
+    assert "development_revision" not in preview["build"]
+    assert "development_revision" not in receipt(other)
     assert receipt(other)["source_mode"] == "development"
     assert receipt(other)["sources"]["main"]["sha256"] != source["sha256"]
+
+
+def test_numbered_build_uses_worktree_without_changing_recipe(project, tmp_path, capsys):
+    path = project / "ghrah/recipe.toml"
+    recipe = load_recipe(project)
+    data = project / "src/data"
+    data.write_text("local change")
+    out = tmp_path / "first"
+    command = ["recipe", "build", str(project), "--development", "--development-revision", "1"]
+    assert main([*command, "--out", str(out), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)["data"]
+    report = receipt(out)
+    assert report["source_mode"] == "development"
+    assert report["development_revision"] == result["build"]["development_revision"] == 1
+    assert result["packages"]["demo"]["record"]["development_revision"] == 1
+    assert (out / "packages/demo/data/share/data").read_text() == "local change"
+    file = result["archives"]["demo"]["file"]
+    assert file == "demo-1.0.0-1-dev.1-linux-x86_64.ghpkg"
+    index = build_index(tmp_path / "source", [out / "archives" / file])
+    again = tmp_path / "again"
+    build_recipe(recipe, again, development=True, development_revision=1)
+    assert build_index(index.root, [again / "archives" / file]).digest == index.digest
+    data.write_text("another change")
+    conflict = tmp_path / "conflict"
+    build_recipe(recipe, conflict, development=True, development_revision=1)
+    with pytest.raises(MeiError, match="同号重发"):
+        build_index(index.root, [conflict / "archives" / file])
+    other = tmp_path / "second"
+    second = build_recipe(recipe, other, development=True, development_revision=2)
+    assert second["packages"]["demo"]["record"]["development_revision"] == 2
+    assert receipt(other)["sources"]["recipe"] == report["sources"]["recipe"]
+    assert "development_revision" not in recipe.packages["demo"]
+    assert path.read_text() == BASE
+
+
+def test_numbered_build_preserves_per_package_baselines_and_relations(tmp_path, capsys):
+    project = shutil.copytree(ROOT / "project", tmp_path / "project")
+    git(project, "init", "-q")
+    out = tmp_path / "out"
+    args = ["recipe", "build", str(project), "--out", str(out), "--development"]
+    assert main([*args, "--development-revision", "2147483647"]) == 0
+    text = capsys.readouterr().out
+    assert "r2-dev.2147483647" in text and "r3-dev.2147483647" in text
+    for name, revision in ((WEB, 2), (BACKEND, 3)):
+        record = json.loads((out / "packages" / name / "control/package.json").read_bytes())
+        assert record["revision"] == revision and record["development_revision"] == 2147483647
+        assert record["requires"] == load_recipe(project).packages[name]["requires"]
+
+
+@pytest.mark.parametrize(
+    "number",
+    ["0", "-1", "2147483648", "1.2", "1_0", "abc", "１", "9" * 5000],
+    ids=["zero", "negative", "overflow", "float", "separator", "word", "unicode", "long"],
+)
+def test_invalid_development_number_fails_before_build(project, tmp_path, capsys, number):
+    out = tmp_path / "out"
+    args = ["recipe", "build", str(project), "--out", str(out), "--development", "--json"]
+    assert main([*args, "--development-revision", number]) == 1
+    assert "development" in json.loads(capsys.readouterr().out)["diagnostics"][0]
+    assert not out.exists()
+
+
+def test_development_revision_requires_snapshot_mode(project, tmp_path, capsys):
+    out = tmp_path / "out"
+    args = ["recipe", "build", str(project), "--out", str(out), "--json"]
+    assert main([*args, "--development-revision", "1"]) == 1
+    assert "同时指定 --development" in json.loads(capsys.readouterr().out)["diagnostics"][0]
+    with pytest.raises(BuildError, match="development_revision"):
+        build_recipe(load_recipe(project), out, development=True, development_revision=True)
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("path", ["src/new", "ghrah/extra"])
@@ -164,17 +241,48 @@ timeout_seconds={timeout}
 """
 
 
-def run(project, tmp_path, extra):
+@pytest.fixture(params=["bubblewrap", "lxc-exec"])
+def executor(request, monkeypatch):
+    if request.param == "bubblewrap":
+        return None
+    if "MEI_TEST_LXC_EXEC" not in os.environ:
+        pytest.skip("需提供官方 MEI_TEST_LXC_EXEC")
+    monkeypatch.setattr("mei.recipe_actions._bubblewrap", lambda *_: pytest.fail("重复隔离"))
+    return Path(os.environ["MEI_TEST_LXC_EXEC"])
+
+
+def run(project, tmp_path, extra, executor=None):
     (project / "ghrah/recipe.toml").write_text(BASE + extra)
     out = tmp_path / "out"
     out.mkdir(exist_ok=True)
-    build_recipe(load_recipe(project), out, development=True)
+    build_recipe(
+        load_recipe(project), out, development=True, lxc_exec=executor, bubblewrap=executor is None
+    )
     return out
 
 
 def test_missing_tool(project, tmp_path):
     with pytest.raises(BuildError, match="缺少工具"):
         run(project, tmp_path, action("").replace("python3", "nonexistent-tool-for-test"))
+
+
+@pytest.mark.skipif(platform.machine() != "x86_64", reason="MXC Linux x64")
+def test_mxc_rejects_unknown_binary_before_launch(project, tmp_path, monkeypatch):
+    monkeypatch.setattr("mei.recipe_actions._bubblewrap", lambda *_: pytest.fail("不应回退"))
+    monkeypatch.setattr("mei.recipe_mxc.run_bounded", lambda *a, **kw: pytest.fail("不应启动"))
+    fake = tmp_path / "lxc-exec"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o700)
+    with pytest.raises(BuildError, match="摘要不符"):
+        run(project, tmp_path, action("pass"), fake)
+    assert not list((tmp_path / "out").iterdir())
+
+
+def test_no_actions_need_no_executor(project, tmp_path):
+    out = tmp_path / "out"
+    args = ["recipe", "build", str(project), "--out", str(out), "--lxc-exec"]
+    assert main([*args, str(tmp_path / "absent")]) == 0
+    assert "executor" not in receipt(out)
 
 
 def test_foreign_target(project, tmp_path):
@@ -184,7 +292,37 @@ def test_foreign_target(project, tmp_path):
 
 
 @pytest.mark.integration
-def test_read_only_inputs_actions_and_checks(project, tmp_path, monkeypatch):
+def test_recipe_cwd_and_roots(project, tmp_path, executor):
+    code = """
+import os
+from pathlib import Path
+work = Path(os.environ["MEI_WORK"])
+inputs = Path(os.environ["MEI_INPUTS"])
+home = Path(os.environ["HOME"])
+assert Path.cwd() == work / "recipe"
+assert Path("../main/src/data").read_text() == "one"
+assert Path("recipe.toml").samefile(inputs / "recipe/recipe.toml")
+"""
+    if executor:
+        code += """
+assert work.parent == home.parent == inputs.parent
+assert work.parent.name.startswith(".mei-build-")
+assert not (work.parent.parent / "unrelated").exists()
+"""
+    else:
+        code += """
+assert str(work) == "/work"
+assert str(inputs) == "/inputs"
+assert str(home) == "/home/build"
+"""
+    parent = tmp_path / "out dir '中文"
+    parent.mkdir()
+    (parent / "unrelated").touch()
+    run(project, parent, action(code).replace('cwd="main"', 'cwd="recipe"'), executor)
+
+
+@pytest.mark.integration
+def test_read_only_inputs_actions_and_checks(project, tmp_path, monkeypatch, executor):
     monkeypatch.setenv("SECRET_FROM_PARENT", "absent")
     (project / "ghrah/patches").mkdir()
     (project / "ghrah/patches/fix").write_text(" patched")
@@ -193,15 +331,24 @@ def test_read_only_inputs_actions_and_checks(project, tmp_path, monkeypatch):
         tmp_path,
         action(
             """
-import os,sys
+import errno,os,sys
 from pathlib import Path
 assert sys.argv[1]=="$HOME; literal"
 assert "SECRET_FROM_PARENT" not in os.environ
 assert os.environ["MEI_TARGET"]=="linux-x86_64"
 assert os.environ["CUSTOM"]=="ok"
-for path in ["/inputs/main/src/data","/work/recipe/recipe.toml"]:
+work=Path(os.environ["MEI_WORK"])
+inputs=Path(os.environ["MEI_INPUTS"])
+home=Path(os.environ["HOME"])
+assert Path.cwd()==work/"main"
+(home/"test").touch()
+assert (inputs/"main/src/data").read_text()=="one"
+assert (work/"recipe/recipe.toml").read_text().startswith('kind="packaging"')
+assert (inputs/"recipe/patches/fix").read_text()==" patched"
+assert (work/"recipe/recipe.toml").samefile(inputs/"recipe/recipe.toml")
+for path in [inputs/"main/src/data",work/"recipe/recipe.toml",work/"extra"]:
     try: Path(path).write_text("bad")
-    except OSError: pass
+    except OSError as exc: assert exc.errno==errno.EROFS
     else: raise AssertionError("writable")
 import socket
 assert all(name=="lo" for _,name in socket.if_nameindex())
@@ -217,8 +364,15 @@ cwd="main/src"
 needs=["task"]
 argv=["python3","-c","assert open('data').read()=='one patched'"]
 """,
+        executor,
     )
     report = receipt(out)
+    if executor:
+        assert report["executor"]["name"] == "lxc-exec"
+        assert report["executor"]["containment"] == "process"
+        assert str(executor) not in (out / "build.json").read_text()
+    else:
+        assert "executor" not in report
     assert [r["name"] for r in report["actions"]] == ["task", "check"]
     assert report["actions"][0]["patches"] == [
         {
@@ -263,9 +417,9 @@ argv=["python3","-c","raise RuntimeError('check failed')"]
         ),
     ],
 )
-def test_atomic_failure(project, tmp_path, spec, message):
+def test_atomic_failure(project, tmp_path, spec, message, executor):
     with pytest.raises(BuildError, match=message):
-        run(project, tmp_path, spec)
+        run(project, tmp_path, spec, executor)
     assert not list((tmp_path / "out").iterdir())
     assert not list(tmp_path.glob(".mei-build-*"))
     assert (project / "src/data").read_text() == "one"
@@ -282,7 +436,7 @@ def test_output_below_source_is_not_an_input(project):
 
 
 @pytest.mark.integration
-def test_offline_observer_twice(tmp_path):
+def test_offline_observer_twice(tmp_path, executor):
     """用显式指定的已提交工程验证实际四动作。"""
     if not os.environ.get("MEI_OBSERVER_PROJECT"):
         pytest.skip("需要 MEI_OBSERVER_PROJECT 指向带配方的固定 Observer 提交")
@@ -292,7 +446,7 @@ def test_offline_observer_twice(tmp_path):
     for index in range(2):
         out = tmp_path / str(index)
         out.mkdir()
-        result = build_recipe(recipe, out)
+        result = build_recipe(recipe, out, lxc_exec=executor, bubblewrap=executor is None)
         report = receipt(out)
         assert [a["name"] for a in report["actions"]] == [
             "install-web",

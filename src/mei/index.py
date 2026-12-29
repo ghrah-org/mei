@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mei.entity.resolution import check_closure
+from mei.entity.revision import identity_key
 from mei.errors import MeiError
 from mei.native_artifact import target_parts
 from mei.package import _parse, inspect_package
-from mei.package_contract import IDENTITY, check_structure, project_entry
+from mei.package_contract import check_structure, project_entry
 from mei.package_metadata import SHA256, _fields, check_identity, check_options
 from mei.package_snapshot import read_index
 
@@ -24,7 +25,7 @@ _LIMIT = 8 << 20
 
 def _key(entry):
     if "package" not in entry:
-        return tuple(entry[k] for k in IDENTITY)
+        return identity_key(entry)
     meta = entry["package"]
     return meta["id"], "-".join(target_parts(meta["target"])), meta["version"], meta["revision"]
 

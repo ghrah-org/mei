@@ -11,6 +11,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from mei.adapters.console import emit
+from mei.entity.revision import package_label, revision_text
 from mei.errors import MeiError
 
 PACKAGE_SUFFIX = ".ghpkg"
@@ -89,7 +90,7 @@ def _package(args: argparse.Namespace) -> int:
         emit("package", result)
         return 0
     meta = result["package"]
-    print("{id} {version} 修订 {revision} ({target})".format_map(meta))
+    print(package_label(meta))
     print(f"文件 {result['path']}")
     if "payload_verified" in result:
         print(f"许可证 {meta['license']}，载荷文件 {len(result['files'])} 项")
@@ -114,7 +115,7 @@ def _package(args: argparse.Namespace) -> int:
                     print(f"  {scheme} ({spec['contract']}) {', '.join(spec['actions'])}")
         for field, label in (("requires", "依赖"), ("conflicts", "冲突")):
             for item in meta[field]:
-                revision = f" 修订 ≥ {item['revision']}" if "revision" in item else ""
+                revision = f" 修订 ≥ {revision_text(item)}" if "revision" in item else ""
                 rule = result.get("selection", {}).get(item["id"]) if field == "requires" else None
                 mode = ""
                 if rule:
@@ -280,8 +281,29 @@ def _register_recipe(groups: argparse._SubParsersAction) -> None:
         if action != "plan":
             cmd.add_argument("--out", type=Path, required=True, help="新目录或空目录")
         if action == "build":
+            executor = cmd.add_mutually_exclusive_group()
+            executor.add_argument(
+                "--bubblewrap",
+                action="store_true",
+                help="仅 Linux，显式使用旧版 Bubblewrap 挂载布局",
+            )
+            executor.add_argument(
+                "--lxc-exec",
+                type=Path,
+                help="Linux x64 官方执行器绝对路径（默认从 PATH 查找 lxc-exec）",
+            )
+            executor.add_argument(
+                "--wxc-exec",
+                type=Path,
+                help="Windows x64 执行器绝对路径（默认查找 PATH 中的 wxc-exec.exe，隔离桌面）",
+            )
             cmd.add_argument(
                 "--development", action="store_true", help="包含本地选区改动，标记为开发快照"
+            )
+            cmd.add_argument(
+                "--development-revision",
+                metavar="N",
+                help="配合 --development 为本次各输出包指定开发序号（1 至 2147483647）",
             )
         if action == "stage":
             cmd.add_argument("--prebuilt", action="store_true", help="显式使用已备产物，跳过动作")
@@ -306,7 +328,20 @@ def _recipe(args: argparse.Namespace) -> int:
     if args.recipe_action == "plan":
         result = plan_recipe(recipe)
     elif args.recipe_action == "build":
-        result = build_recipe(recipe, args.out, development=args.development)
+        number = args.development_revision
+        if number is not None and not (
+            number.isascii() and number.isdecimal() and len(number) <= 10
+        ):
+            raise MeiError("--development-revision 必须是 1 至 2147483647 的十进制整数")
+        result = build_recipe(
+            recipe,
+            args.out,
+            development=args.development,
+            development_revision=int(number) if number is not None else None,
+            lxc_exec=args.lxc_exec,
+            wxc_exec=args.wxc_exec,
+            bubblewrap=args.bubblewrap,
+        )
     else:
         result = stage_static(recipe, args.out, prebuilt=args.prebuilt)
     if args.json:
@@ -319,7 +354,13 @@ def _recipe(args: argparse.Namespace) -> int:
         print(f"未执行动作 {', '.join(recipe.actions)}")
     for name, package in result["packages"].items():
         if args.recipe_action == "plan":
-            print(f"{name} {package['version']} 修订 {package['revision']}")
+            print(f"{name} {package['version']} 修订 {revision_text(package)}")
+        elif "development_revision" in package["record"]:
+            record = package["record"]
+            print(
+                f"{name} {record['version']} r{revision_text(record)}  "
+                f"{len(package['files'])} 个文件"
+            )
         else:
             print(f"{name} 分配 {len(package['files'])} 个文件")
     for item in result["pending_requires"]:

@@ -6,10 +6,10 @@ from copy import deepcopy
 from pathlib import Path
 
 from mei.entity.resolution import check_selection
+from mei.entity.revision import identity_key
 from mei.entity.selection import release
 from mei.errors import MeiError
 from mei.package_contract import (
-    IDENTITY,
     PackageRecord,
     check_order,
     check_relations,
@@ -21,7 +21,7 @@ from mei.package_contract import (
 def read_index(raw: bytes) -> dict:
     index = read_document("package-index", raw)
     entries = index["packages"]
-    check_order([tuple(row[k] for k in IDENTITY) for row in entries], "package-index.packages")
+    check_order([identity_key(row) for row in entries], "package-index.packages")
     if len({row["sha256"] for row in entries}) != len(entries):
         raise MeiError("package-index: 不同身份引用同一归档")
     for row in entries:
@@ -37,7 +37,7 @@ def merge_indexes(indexes: Iterable[tuple[str, list[dict]]]) -> tuple[str, dict]
     for source, entries in indexes:
         hashes.add(source)
         for row in entries:
-            key = tuple(row[k] for k in IDENTITY)
+            key = identity_key(row)
             sha = row["sha256"]
             prior = identities.setdefault(key, sha)
             if prior != sha:
@@ -58,7 +58,7 @@ def check_installed(rows: Iterable[dict], installed: dict) -> None:
     """安装的同号内容同样参与冲突检查，即使它当前不再可选。"""
     for row in rows:
         prior = installed.get(row["id"])
-        if prior and all(row[k] == prior[k] for k in IDENTITY) and row["sha256"] != prior["sha256"]:
+        if prior and identity_key(row) == identity_key(prior) and row["sha256"] != prior["sha256"]:
             raise MeiError(f"{row['id']} 与已装包同身份异摘要")
 
 

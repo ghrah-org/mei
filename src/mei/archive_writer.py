@@ -11,6 +11,7 @@ from pathlib import Path
 
 from mei import archive_codec as codec
 from mei.binary_archive import inspect_stream
+from mei.entity.revision import revision_text
 from mei.errors import BuildError, MeiError
 from mei.package_allocation import encode_record
 from mei.package_contract import validate_control
@@ -110,7 +111,7 @@ def _write(root: Path, out: Path) -> dict:
     control, meta, table = _control(root / "control")
     if meta["id"] != root.name:
         raise BuildError(f"包目录与记录 ID 不一致 {root}")
-    name = "{id}-{version}-{revision}-{target}.ghpkg".format_map(meta)
+    name = f"{meta['id']}-{meta['version']}-{revision_text(meta)}-{meta['target']}.ghpkg"
     path = out / name
     with path.open("xb") as stream:
         codec.start_archive(stream)

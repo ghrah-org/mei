@@ -15,7 +15,7 @@ from referencing import Registry, Resource
 from mei.errors import MeiError
 
 _MAX_BYTES = 1024 * 1024
-_TOML_VALIDATOR = validators.extend(
+StrictIntegerValidator = validators.extend(
     Draft202012Validator,
     type_checker=Draft202012Validator.TYPE_CHECKER.redefine(
         "integer", lambda _checker, value: type(value) is int
@@ -74,11 +74,11 @@ def _validate(
     registry = Registry()
     validator_type = Draft202012Validator
     if kind == "packaging" and version == 3:
-        validator_type = _TOML_VALIDATOR
+        validator_type = StrictIntegerValidator
         shared = json.loads(files("mei").joinpath("schemas/package-contracts-v1.json").read_bytes())
         registry = registry.with_resource(shared["$id"], Resource.from_contents(shared))
     elif kind in ("component", "distribution") and version in (3, 4):
-        validator_type = _TOML_VALIDATOR
+        validator_type = StrictIntegerValidator
         dependencies = ("toml-types-v1.json",)
         if version == 4:
             dependencies += (f"{kind}-v3.json",)

@@ -25,7 +25,9 @@ uv run --locked python -m mei --version
 
 ## 从打包配方构建多个包
 
-用 `mei recipe plan` 查看配方，`mei recipe build` 从受控来源离线构建并把每个包写入 `archives/`。已备好文件时可以先用 `mei recipe stage` 分包，再用 `mei recipe pack` 封装。带原生动作的构建需要 Linux、bubblewrap 和本地依赖缓存。
+用 `mei recipe plan` 查看配方，`mei recipe build` 从受控来源离线构建并把每个包写入 `archives/`。已备好文件时可以先用 `mei recipe stage` 分包，再用 `mei recipe pack` 封装。带原生动作的构建需要可用的隔离后端和本地依赖缓存。
+
+有工具或动作的配方默认使用 [MXC 1.3.0](docs/recipe.md#使用官方-mxc-执行器)。请在构建机的 `PATH` 中准备 Linux x86_64 的 `lxc-exec` 或 [Windows x64](docs/recipe.md#windows-x64-原生动作) 的 `wxc-exec.exe`，也可用 `--lxc-exec` 或 `--wxc-exec` 指定绝对路径。缺失、校验或隔离失败会终止构建。Linux 可用 `--bubblewrap` 显式选择旧后端。纯资源配方无需执行器。
 
 新版 `.ghpkg` 使用 ar 和两份独立的 zstd 压缩流。`mei inspect` 和 `mei verify` 可脱离源码完整验包。`mei inspect --control-only` 只读取新版控制信息，载荷仍未校验。详见[配方构建与分包](docs/recipe.md)。新版索引可独立发布、同步、预览并核对精确计划，见[从软件源生成离线计划](docs/package-contracts.md#从软件源生成离线计划)。新版无脚本包可在独立根内[提交安装计划并读取快照](docs/package-contracts.md#提交无脚本安装计划)。Linux x86_64 上可单独[批准新版 postinst](docs/package-contracts.md#批准新版-postinst)。旧 ZIP 实例继续使用原有入口。要验证新版安装，请[保留旧实例并在独立根重建选择](docs/package-contracts.md#保留旧实例并在独立根重建选择)。
 

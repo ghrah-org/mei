@@ -18,7 +18,7 @@
 
 | 结构 | 数据形状与约束 |
 | --- | --- |
-| [package/2](../tests/fixtures/packaging/ghrah-observer-backend.package.json) | `id, version, revision, target` 确定身份。另有 `summary, license, maintainers, requires, conflicts, hooks, artifacts, files_sha256`。仅 `description, homepage, upstream` 可缺省 |
+| [package/2](../tests/fixtures/packaging/ghrah-observer-backend.package.json) | `id, version, revision, target` 和可选的 `development_revision` 确定身份。另有 `summary, license, maintainers, requires, conflicts, hooks, artifacts, files_sha256`。描述字段 `description, homepage, upstream` 可缺省 |
 | [files.json](../tests/fixtures/packaging/ghrah-observer-backend.files.json) | 每个普通载荷恰好一项 `path, size, mode, sha256`。模式为 420 或 493。相对路径不含 `data/` 包装层。文件表摘要取原始字节 |
 | [package-index/2](../tests/fixtures/packaging/index.json) | `suite, packages`。每项为精确锁、归档字节数 `size`、`summary, license, requires, conflicts, yanked`。软件源相对位置按 `pool/<sha256>.ghpkg` 推导。无可编辑路径，无旧交付摘要 |
 | [package-plan/1](../tests/fixtures/packaging/plan.json) | `root, revision, target, requests, source_sha256, changes`。单源摘要取索引原文。多源规则见下文。每项变化记录 `id, before, after, postinst`。前后值为归档摘要，空的一侧用 `null`。`postinst` 表示候选要求执行，不构成授权 |
@@ -26,7 +26,30 @@
 | [distribution-lock/1](../tests/fixtures/packaging/lock.json) | `id, members`。组合包 ID 与所有成员的精确锁。不能包含组合包自身 |
 | [distribution-inputs/1](../tests/fixtures/packaging/inputs.json) | `id, services, resources`。服务按实例键指向 `package, definition`，资源按用途指向 `package, export, format, members`。与锁同属一个组合包 |
 
-精确锁是身份四项加 `sha256`，整包摘要不写回包内。`root` 是安装根的逻辑 ID。安装修订允许 0 至 9007199254740991，包修订允许 1 至 2147483647。目标只接受 `linux-x86_64`、其 `-gnu` 和 `-musl` 变体以及 `windows-x86_64`。快照目标代表执行环境，可选择匹配的两段通用包。单项精确版本关系里的修订是下界，发行版锁中的修订必须相等。
+精确锁是完整包身份加 `sha256`，整包摘要不写回包内。`root` 是安装根的逻辑 ID。安装修订允许 0 至 9007199254740991，包修订允许 1 至 2147483647。目标只接受 `linux-x86_64`、其 `-gnu` 和 `-musl` 变体以及 `windows-x86_64`。快照目标代表执行环境，可选择匹配的两段通用包。
+
+## 正式修订与开发修订
+
+同一版本的开发包以正式修订为基线。下例是 `r5-dev.2` 的精确锁，归档文件名为 `demo-1.0.0-5-dev.2-linux-x86_64.ghpkg`。摘要仅为格式示例。
+
+```json
+{
+  "id": "demo",
+  "version": "1.0.0",
+  "revision": 5,
+  "development_revision": 2,
+  "target": "linux-x86_64",
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+```
+
+- 正式包省略 `development_revision`。开发包在包记录、索引行、快照包锁和发行成员锁中保留该字段，取值为 1 至 2147483647 的整数。禁止写入 0、空值、浮点数或字符串。计划和快照顶层的 `revision` 仍只表示安装根的事务修订。
+- [选版](../src/mei/entity/selection.py)先比较 SemVer，再比较正式修订，最后比较开发序号。只在比较时将缺省序号视为 0。因此 `r5 < r5-dev.1 < r5-dev.2 < r5-dev.10 < r6`。普通更新禁止从 `r5-dev.2` 降回 `r5`。
+- `requires` 和 `conflicts` 仅在单项精确版本上允许修订下界。指定开发序号还须给出基线修订。例如 `{ id = "demo", version = "=1.0.0", revision = 5, development_revision = 2 }` 匹配同一版本的 `r5-dev.2`、更高开发序号和 `r6`，不匹配 `r5` 或 `r5-dev.1`。仅写 `revision = 5` 也匹配 `r5` 和 `r5-dev.1`。
+- 精确锁要逐项相等。不同源的同一开发身份若对应不同归档，联合查询和安装历史检查都会拒绝。软件源名称不参与身份比较。
+- 旧版 mei 会拒绝包含新字段的记录。首次成功安装开发包时，`packages.sqlite3` 随提交增设开发身份历史表并升级到第 3 版。只读预览、纯正式包安装和失败回滚均不会触发这次升级。以后即使换回正式包，该安装根仍需新版 mei 管理。试用时应使用独立安装根。
+
+`mei recipe build --development` 允许从工作树构建快照。构建方可同时传入 [`--development-revision N`](recipe.md#指定开发修订)，给本次各输出包指定开发序号。单用 `--development` 不改变包身份。旧 ZIP 组件包不支持此字段。
 
 ## 校验次序
 
@@ -34,7 +57,7 @@
 2. `PackageRecord(archive)` 默认调用 [独立读取器](../src/mei/binary_archive.py)，保留已验资源和原始归档摘要。内存接口持有全部文件，适合已取得字节的消费方。仅需验包时优先使用 `inspect_package(path, expected_sha256)`。它逐段验证文件，不保留整组载荷。显式传入 `decode` 只适用于可信解码器或固定测试向量。
 3. 归档须写齐空值的实际容器类型。缺省关系为 `[]`，无脚本为 `{}`，无制品为 `[]`。仅有依赖且无脚本和制品的元包可没有载荷。`postinst` 声明 `path, runner, timeout_seconds, writes, sha256`，超时 1 至 60 秒，只允许 `["staging"]`。控制区脚本不得冒充载荷。检查不执行脚本。
 4. 文件表和制品按路径严格升序。每条制品只含具体 `path`、`format` 和至多一个 `name` 或 `export`。目录以 `/` 结尾，成员仅从本包已核文件表按边界选取。无格式文件只进文件表。所有键在包内唯一。服务定义无键，声明 ID 与文件名一致。内部入口和配置由服务管理器的同版离线规则检查。
-5. 关系、直接请求、计划变化、快照和组合锁成员按包名严格升序，资源所需成员按相对路径严格升序。索引按 `(id, version, revision, target)` 严格升序。这里字符串按字面排序，修订按整数排序。选版另用 SemVer。`verify_index` 把每一行与归档投影逐项核对，索引本身不提供信任或授权。
+5. 关系、直接请求、计划变化、快照和组合锁成员按包名严格升序，资源所需成员按相对路径严格升序。索引按 [identity_key](../src/mei/entity/revision.py) 给出的 `(id, version, revision, development_revision, target)` 严格升序。这里字符串按字面排序，修订按整数排序。选版另用 SemVer。`verify_index` 把每一行与归档投影逐项核对，索引本身不提供信任或授权。
 6. `InstalledSnapshot(raw, records)` 从已读记录中按摘要选取，核对精确身份、目标、直接请求、依赖、冲突和环。`check_transition` 对照相邻快照、索引原文和逐包变化，拒绝源漂移、降级及执行条件变化。该函数不提交事务，不代替历史身份库、宿主探测或授权复查。
 7. 在 `with` 内调用 `pins()`、`metadata(package)`、`definition(package, id)`、`resource(package, key, format_name)` 或 `distribution(package)`。返回副本或不可变字节。关闭后不能继续读取。直接从字节构造的测试快照只持有内存副本。从安装根打开的快照另外持有归档句柄。
 
