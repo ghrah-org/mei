@@ -472,3 +472,137 @@ def test_retained_and_new_profiles_both_enforce_exact_members(tmp_path):
     with pytest.raises(MeiError, match="distribution-lock"):
         apply("add", ["desktop-demo"], plan=encode_record(doc), root_id="demo", index=source)
     assert query_status(base["root"])["revision"] == 1
+
+
+@pytest.mark.parametrize(
+    "host", ["10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.91.79", "[fd00::1]"]
+)
+def test_lan_requires_exact_grant(host):
+    from mei.source_transport import endpoint
+
+    url = f"http://{host}:18080/v1/"
+    with pytest.raises(MeiError, match="--allow-insecure-http"):
+        endpoint(url)
+    assert endpoint(url, insecure_http_url=url).hostname == host.strip("[]")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.org",
+        "http://localhost",
+        "http://8.8.8.8",
+        "http://172.15.255.255",
+        "http://172.32.0.1",
+        "http://100.64.0.1",
+        "http://169.254.169.254",
+        "http://0.0.0.0",
+        "http://192.0.2.1",
+        "http://[::ffff:192.168.1.1]",
+        "http://[fe80::1]",
+        "http://[fd00::1%25eth0]",
+        "http://user:pass@10.1.1.1",
+        "http://10.1.1.1/?token",
+        "http://10.1.1.1/#anchor",
+        "http://10.1.1.1:0",
+        "http://10.1.1.1:65536",
+        "http://10.1",
+        "http://010.1.1.1",
+        "http://10.1.1.1:",
+        "https://10.1.1.1/",
+    ],
+)
+def test_http_flag_cannot_authorize_other_addresses(url):
+    from mei.source_transport import endpoint
+
+    with pytest.raises(MeiError):
+        endpoint(url, insecure_http_url=url)
+
+
+def test_http_grant_is_local_and_does_not_relax_signatures(channel, directory, monkeypatch, capsys):
+    import http.client
+
+    key, requests, _ = channel
+    original = configure("list")
+    url = original["sources"]["origin"]["path"].replace("127.0.0.1", "192.168.91.79")
+    args = [
+        "source",
+        "add-remote",
+        "lan",
+        url,
+        "--publisher",
+        "builder",
+        "--key",
+        str(key) + ".pub",
+    ]
+    assert main(args) != 0
+    with pytest.raises(SystemExit):
+        main([*args, "--allow-insecure"])
+    assert configure("list") == original
+    assert main([*args, "--allow-insecure-http"]) == 0
+    assert "传输未加密" in capsys.readouterr().out
+    assert requests == []
+    assert configure("list")["sources"]["lan"]["insecure_http_url"] == url
+    assert main([*args[:2], "other", *args[3:]]) != 0
+    # 只将测试连接送到回环夹具，不请求真实局域网。
+    connection = http.client.HTTPConnection
+
+    def local(host, port, **kwargs):
+        assert host == "192.168.91.79"
+        return connection("127.0.0.1", port, **kwargs)
+
+    monkeypatch.setattr(http.client, "HTTPConnection", local)
+    first = configure("sync", "lan")
+    assert first["active"] == "origin"
+    assert "insecure_http_url" not in first["sources"]["origin"]
+    assert first["sources"]["lan"]["transfer"]["archive_bytes"] > 0
+    (directory / "release.json.sig").write_bytes(b"invalid")
+    requests.clear()
+    with pytest.raises(MeiError):
+        configure("sync", "lan")
+    assert requests == ["release.json", "release.json.sig"]
+    assert configure("list") == first
+    configure("remove", "lan")
+    assert main(args) != 0
+
+
+@pytest.mark.parametrize("new", ["http://10.0.0.2/a", "http://10.0.0.1:81/a", "http://10.0.0.1/b"])
+def test_http_grant_cannot_move(channel, new, tmp_path):
+    from mei.source_transport import fetch
+
+    key, requests, _ = channel
+    data = configure(
+        "add-remote",
+        "lan",
+        url="http://10.0.0.1/a",
+        publisher="builder",
+        key=key.with_suffix(".pub"),
+        allow_insecure_http=True,
+    )
+    source = data["sources"]["lan"]
+    source["path"] = new
+    (tmp_path / "mei-home/sources.json").write_text(json.dumps(data))
+    with pytest.raises(MeiError, match="完整 HTTP"):
+        configure("sync", "lan")
+    with pytest.raises(MeiError, match="完整 HTTP"):
+        fetch(source, "release.json", tmp_path / "unused", 16384)
+    assert requests == []
+
+
+def test_lan_rejects_redirect(monkeypatch, tmp_path):
+    import http.client
+    from unittest.mock import MagicMock
+
+    from mei.source_transport import fetch
+
+    connection = MagicMock()
+    response = connection.getresponse.return_value.__enter__.return_value
+    response.status = 302
+    response.getheader.return_value = "http://10.1.1.2/"
+    monkeypatch.setattr(http.client, "HTTPConnection", lambda *a, **kw: connection)
+    url = "http://10.1.1.1/"
+    source = {"kind": "remote", "path": url, "insecure_http_url": url}
+    with pytest.raises(MeiError, match="HTTP 302"):
+        fetch(source, "release.json", tmp_path / "unused", 16384)
+    connection.request.assert_called_once()
+    assert not (tmp_path / "unused").exists()

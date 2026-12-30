@@ -48,8 +48,14 @@ def _register_sources(groups, execute):
             cmd.add_argument("--target")
             cmd.add_argument("--channel", default="unstable")
         if action == "add-remote":
+            cmd.allow_abbrev = False
             cmd.add_argument("url")
             cmd.add_argument("--publisher", required=True)
+            cmd.add_argument(
+                "--allow-insecure-http",
+                action="store_true",
+                help="仅授权本次登记的私网 IP 地址使用明文 HTTP，仍强制验签",
+            )
         if action in ("rotate", "add-remote"):
             cmd.add_argument("--key", type=Path, required=True)
         if action == "rotate":
@@ -95,6 +101,7 @@ def _source(args: argparse.Namespace) -> int:
         getattr(args, "path", None),
         getattr(args, "branch", "unstable"),
         url=getattr(args, "url", None),
+        allow_insecure_http=getattr(args, "allow_insecure_http", False),
         publisher=getattr(args, "publisher", None),
         key=getattr(args, "key", None),
         channel=getattr(args, "channel", "unstable"),
@@ -114,6 +121,8 @@ def _source(args: argparse.Namespace) -> int:
             commit = source.get("commit") or source["sha256"] or "未同步"
             branch = source.get("branch") or source["channel"]
             print(f"{mark} {name}  {source['path']}  {branch}  {commit}")
+            if source.get("insecure_http_url"):
+                print("  已授权明文 HTTP，传输未加密，仍强制校验签名")
             if pin := source.get("key_sha256"):
                 print(f"  发布者 {source['publisher']}  公钥 SHA-256 {pin}")
             if (

@@ -27,7 +27,7 @@ from mei.source_transport import endpoint, fetch
 def validate(source: dict) -> None:
     """配置只能引用本机生成的快照标识。远程公钥不由服务器指定。"""
     if source["kind"] == "remote":
-        endpoint(source["path"])
+        endpoint(source["path"], insecure_http_url=source.get("insecure_http_url"))
         if (
             source["key"] != public_key(source["key"])
             or fingerprint(source["key"]) != source["key_sha256"]
@@ -59,9 +59,14 @@ def register(
     key: Path | None,
     channel: str,
     target: str | None,
+    allow_insecure_http: bool = False,
 ) -> dict:
     """只记录本地授权。登记和密钥更换均不访问网络。"""
     result = dict(channel=channel, target=target or execution_target(), sha256=None, snapshot=None)
+    if allow_insecure_http is not False:
+        if allow_insecure_http is not True or not url:
+            raise MeiError("HTTP 授权只适用于远程私网源")
+        result["insecure_http_url"] = url
     if url is not None:
         if not publisher or not key:
             raise MeiError("远程源需要固定发布者与公钥")

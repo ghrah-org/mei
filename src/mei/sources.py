@@ -207,6 +207,7 @@ def configure(
     branch: str = "unstable",
     *,
     url: str | None = None,
+    allow_insecure_http: bool = False,
     publisher: str | None = None,
     key: Path | None = None,
     channel: str = "unstable",
@@ -238,7 +239,13 @@ def configure(
                 if (action == "add-remote") != (url is not None):
                     raise MeiError("远程源需要指定 URL")
                 sources[name] = channel_cache.register(
-                    path, url=url, publisher=publisher, key=key, channel=channel, target=target
+                    path,
+                    url=url,
+                    publisher=publisher,
+                    key=key,
+                    channel=channel,
+                    target=target,
+                    allow_insecure_http=allow_insecure_http,
                 )
                 if data["active"] is None:
                     data["active"] = name
