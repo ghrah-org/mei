@@ -11,6 +11,7 @@ from mei.package_allocation import encode_record
 from mei.package_contract import read_document
 from mei.package_runtime import NATIVE_PIN, check_native_file, kernel_resource
 from mei.package_snapshot import InstalledSnapshot
+from mei.settings_modules import FILE
 
 
 def _kernel(layout: dict) -> str | None:
@@ -137,4 +138,8 @@ def bind_distribution(
     for choice in graph.instances.values():
         choice["definition"] = "@" + choice["definition"]
     graph.check()
+    for row in graph.settings_catalog or ():
+        usage = "integrations.observer." + row["provider"]
+        if not {FILE, row["descriptor"]["module"]} <= set(resources[uses[usage]]["members"]):
+            raise MeiError(f"{usage}: 须显式选择设置描述和视图")
     return graph, uses

@@ -1,0 +1,4 @@
+[
+  {"version": 2}, {"provider": "other"}, {"module": "../other.js"}, {"node": ""},
+  {"keywords": [2]}, {"order": 0.5}, {"id": "foo/bar"}, {"title": " "}, {"contract": "other"}
+]
