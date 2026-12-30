@@ -9,6 +9,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -145,6 +146,19 @@ def _request(filesystem, argv, cwd, env, timeout):
     }
 
 
+class _ExecutorDirectory(TemporaryDirectory):
+    """监督进程退出后映像文件仍可能短暂被占用。只重试私有目录清理。"""
+
+    def cleanup(self):
+        for attempt in range(7):
+            try:
+                return super().cleanup()
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 32 or attempt == 6:
+                    raise
+                time.sleep(0.025 * 2**attempt)
+
+
 def run_wxc(
     executable: Path,
     base: Path,
@@ -160,7 +174,7 @@ def run_wxc(
     if not executable.is_absolute() or not executable.is_file():
         raise BuildError("wxc-exec 需要官方执行器的绝对路径")
     # 复制到授权范围外的本次私有目录，核对实际将执行的字节。配置也留在沙箱外。
-    with TemporaryDirectory(prefix="mei-wxc-") as tmp:
+    with _ExecutorDirectory(prefix="mei-wxc-") as tmp:
         binary = Path(tmp) / "wxc-exec.exe"
         shutil.copyfile(executable, binary)
         with binary.open("rb") as f:

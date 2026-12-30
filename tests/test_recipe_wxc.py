@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from mei.cli import main
 from mei.errors import BuildError
-from mei.recipe_wxc import _request, run_wxc
+from mei.recipe_wxc import _ExecutorDirectory, _request, run_wxc
 
 
 class RequestTests(unittest.TestCase):
@@ -60,6 +60,58 @@ class RequestTests(unittest.TestCase):
                 "ime": False,
             },
         )
+
+    def test_cleanup_only_retries_sharing_violation(self):
+        busy = OSError("busy")
+        busy.winerror = 32
+        temp = _ExecutorDirectory()
+        self.addCleanup(temp.cleanup)
+        with (
+            patch.object(
+                tempfile.TemporaryDirectory, "cleanup", side_effect=[busy, None]
+            ) as remove,
+            patch("mei.recipe_wxc.time.sleep") as wait,
+        ):
+            temp.cleanup()
+        self.assertEqual(remove.call_count, 2)
+        wait.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == "win32", "需要 Windows 文件共享语义")
+    def test_release_real_windows_handle_during_cleanup(self):
+        import _winapi
+
+        temp = _ExecutorDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "wxc-exec.exe"
+        path.write_bytes(b"busy")
+        handle = _winapi.CreateFile(str(path), 0x80000000, 0, 0, 3, 0, 0)
+
+        def release(delay):
+            nonlocal handle
+            if handle is not None:
+                _winapi.CloseHandle(handle)
+                handle = None
+
+        self.addCleanup(release, 0)
+        with patch("mei.recipe_wxc.time.sleep", side_effect=release) as wait:
+            temp.cleanup()
+        wait.assert_called_once()
+        self.assertFalse(Path(temp.name).exists())
+
+    def test_cleanup_keeps_persistent_and_unrelated_errors(self):
+        for code, count in ((32, 7), (5, 1)):
+            error = OSError("locked")
+            error.winerror = code
+            temp = _ExecutorDirectory()
+            self.addCleanup(temp.cleanup)
+            with (
+                patch.object(tempfile.TemporaryDirectory, "cleanup", side_effect=error) as remove,
+                patch("mei.recipe_wxc.time.sleep"),
+                self.assertRaises(OSError) as caught,
+            ):
+                temp.cleanup()
+            self.assertIs(caught.exception, error)
+            self.assertEqual(remove.call_count, count)
 
     def test_wrong_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
