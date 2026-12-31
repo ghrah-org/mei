@@ -27,7 +27,7 @@ from = "main/wheels/*.whl"
 to = "lib/mei/"
 
 [packages.mei]
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.6"
 revision = 1
 summary = "ghrah 打包与系统包管理命令"
 license = "Apache-2.0"

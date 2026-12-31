@@ -14,9 +14,10 @@ def main() -> None:
 
     component = tomllib.loads((root / "component.toml").read_text(encoding="utf-8"))
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    version, sep, local = project["version"].partition("+")
     expected = {
         "id": project["name"],
-        "version": component_version(project["version"], "uv"),
+        "version": component_version(version, "uv") + sep + local,
         "license": project["license"],
     }
     for key, value in expected.items():

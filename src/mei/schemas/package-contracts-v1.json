@@ -6,7 +6,7 @@
     "text": {"type":"string","minLength":1,"pattern":"\\S","not":{"pattern":"\\u0000"}},
     "sha256": {"type":"string","pattern":"^[a-f0-9]{64}(?![\\s\\S])"},
     "revision": {"type":"integer","minimum":1,"maximum":2147483647},
-    "target": {"enum":["linux-x86_64","linux-x86_64-gnu","linux-x86_64-musl","windows-x86_64"]},
+    "target": {"enum":["linux-x86_64","linux-x86_64-gnu","linux-x86_64-musl","windows-x86_64","darwin-arm64"]},
     "version": {"type":"string","pattern":"^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*))*)?(?:\\+[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*)?$","not":{"pattern":"[+\\r\\n]"}},
     "relation": {
       "type":"object","additionalProperties":false,"required":["id","version"],

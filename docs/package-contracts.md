@@ -262,3 +262,9 @@ uv run --locked python tools/export_package_samples.py --toolchain ../ghrah-tool
 ```
 
 旧入口见[组件声明规范](component-manifest.md)。
+
+### 系统设置目录
+
+当根应用 `system-settings` 提供 `module-catalog` 路由时，直接子项须在同一个 Web 导出中选择 `settings-module.json` 和入口 JS。描述符合[模块契约 v1](../src/mei/settings-module-v1.json)，不得指定提供者。选中的服务实例名必须与服务定义 ID 相同。视图文件和节点必须匹配服务声明。通过 `placement = { parent = "system-settings", slot = "auto" }` 请求按服务名排序分配宿主允许的空槽，原模型连接保留恢复槽。显式指定插槽时仍检查父声明、重复和归属。
+
+只有安装快照参与装配。工具链消费同一核定结果生成目录，禁止通过 settings、投影或覆盖写入保留字段 `settings_module_catalog`。旧宿主和挂在 Subject 下的特性沿用原规则。目录是展示数据，业务动作仍由各自服务授权。

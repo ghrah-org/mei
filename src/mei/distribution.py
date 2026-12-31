@@ -18,11 +18,13 @@ from mei.service import (
     resolve_entry,
     route_actions,
 )
+from mei.settings_modules import SETTING, settings_modules
 from mei.source import RepositorySource
 
 NAMESPACE = "ghrah.namespace/v1"
 OBSERVER = "ghrah.observer.registry/v1"
 RESERVED_SETTINGS = {
+    SETTING,
     "service_id",
     "provider",
     "administrator",
@@ -71,6 +73,7 @@ class Distribution:
         *,
         native_kernel: bool = False,
     ) -> None:
+        self.settings_catalog: list[dict] | None = None
         self.native_kernel = native_kernel
         self.path = path
         self.data = data
@@ -370,6 +373,7 @@ class Distribution:
 
     def _check_observer(self) -> None:
         selected = self.data.get("integrations", {}).get("observer", {})
+        self.settings_catalog = settings_modules(selected, self.definitions, self.deliveries)
         placements: dict[str, set[str]] = {name: set() for name in selected}
         slots: set[tuple[str, str]] = set()
         nodes: set[tuple[str, str]] = set()

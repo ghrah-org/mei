@@ -1,6 +1,6 @@
 [project]
 name = "mei"
-version = "0.1.0a4"
+version = "0.1.0a6"
 description = "ghrah 组件开发与系统包管理命令"
 readme = "README.md"
 requires-python = "==3.15.*"
