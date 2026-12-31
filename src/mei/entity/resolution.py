@@ -49,9 +49,21 @@ class Candidates:
             self.groups[row["id"]].append(row)
 
     def solve(
-        self, roots: set[str], target: str, *, installed=None, updates=(), pin=None, removed=()
+        self,
+        roots: set[str],
+        target: str,
+        *,
+        installed=None,
+        updates=(),
+        pin=None,
+        removed=(),
+        pins=None,
     ) -> tuple[dict, list]:
         installed = installed or {}
+        pins = dict(pins or {})
+        if pin and pins.setdefault(pin["id"], pin["sha256"]) != pin["sha256"]:
+            raise MeiError("同一包不能固定两个不同摘要")
+        roots = roots | pins.keys()
         excluded = {}
         failures = []
         selected = {}
@@ -88,7 +100,8 @@ class Candidates:
             viable = []
             for row in sorted(options.values(), key=rank, reverse=True):
                 why = incompatibility(row["target"], target)
-                if pin and key == pin["id"] and row["sha256"] != pin["sha256"]:
+                if key in pins and row["sha256"] != pins[key]:
+                    reject(chain, "与指定提供方的归档摘要不符", row)
                     continue
                 if row["yanked"] and row["sha256"] != prior:
                     why = "已撤回"

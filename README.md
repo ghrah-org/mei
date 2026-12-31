@@ -223,6 +223,29 @@ mei remove ghrah-observer-backend ghrah-service-manager ghrah-kernel
 
 本版支持 Linux 上的 Bubblewrap（`bwrap`）隔离执行 Python 3.15 脚本。`preinst` 和 `prerm` 只读，声明了 `staging` 的 `postinst` 可在临时工作目录生成普通文件。工作目录按文件名提供该包的服务定义，脚本从标准输入读取操作上下文，须返回含布尔值 `changed` 的 JSON 对象。执行最长 60 秒，非零退出、超时、回执错误、无法建立隔离都会阻止提交。暂不支持提交后执行的 `postrm`，含该声明的包会被拒绝。
 
+## 从模板或能力查到实际包
+
+`mei resolve` 在本地做只读预览。指定 `--root` 时以已有安装根为基线，省略时按空根推演。使用已核对的 `package-index/2` 和该快照对应的模板与提供记录。可传 `--index-sha256` 固定索引摘要。
+
+```sh
+mei resolve --index "$INDEX" --request "$REQUEST" --target linux-x86_64-gnu --json
+mei --root "$ROOT" resolve --index "$INDEX" --request "$REQUEST" --target linux-x86_64-gnu
+```
+
+请求是一个本地 JSON 对象，允许组合以下数组。未提供的数组视为空。一个仅查系统包的请求可写成 `{"packages":["ghrah-subject"]}`。
+
+| 字段 | 每项内容 |
+| --- | --- |
+| `agents` | 模板 `id`、正整数 `revision`、`members`。每个成员包含 `namespace`、`name`、`version`、完整 `member`、`type` 和 `ability_type`。无需提示词或配置 |
+| `abilities` | 单独请求一个成员，字段同上。也可以用 `ability` 和 `version` 请求整份能力 |
+| `packages` | 直接请求的包名 |
+| `providers` | 每项固定 `ability`、`version`、提供包名 `provider`、包归档摘要 `package_sha256`、定义摘要 `digest` 和 `source`。成员列表 `members` 每项含 `member`、`kind`、`ability_type`。内置定义填 `builtin`、`kernel`，宿主声明填 `host`、`external` |
+| `bindings` | 选定提供记录的前五个字段，精确到两个 SHA-256 摘要。绑定无效时停止，避免改选 |
+
+同一能力的成员由一份定义满足，成员类型为 `operation`、`skill` 或 `mcp`。尚未确认多版本并存时拒绝同一能力的不同版本。提供方组合超过 256 种时先明确绑定。包求解器同时检查直接请求、现有安装、依赖、冲突和平台，包预检再核验变更的归档和组合锁。
+
+JSON 响应中的 `data.selected.related` 是这次请求涉及的去重包名，`packages` 还保留原有安装。多个方案可行且没有唯一复用选择时，`selected` 为空，查看 `alternatives` 后补充绑定。输入中的能力与包映射由调用方提供并核实来源。此命令不能证明运行时登记、可执行性或成员授权，不会导入模板、安装包或签发执行计划。
+
 ## 模拟系统包变更
 
 在 `add`、`remove` 或 `update` 上加 `--simulate` 或 `-s`，会以只读方式打开当前离线实例数据库，检查完整组合并输出拟变更。模拟不创建实例、不执行维护脚本、不下载依赖、不修改选择。未设置实例时默认从空组合开始。
