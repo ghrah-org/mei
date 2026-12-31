@@ -19,6 +19,10 @@ NAMESPACE = "mei-package-index-v1"
 MAX_LIFETIME = 31 * 86400
 
 
+class ExpiredChannelError(MeiError):
+    """签名声明已过期，供只读维护端区分网络和核验失败。"""
+
+
 def public_key(value: str) -> str:
     """只保留 OpenSSH Ed25519 公钥，禁止注入 allowed_signers 的选项或其他身份。"""
     if not isinstance(value, str):
@@ -57,8 +61,11 @@ def validity(doc: dict) -> None:
         for k in ("serial", "issued", "expires")
     ):
         raise MeiError("渠道序号或时间无效")
-    if not doc["issued"] <= time.time() < doc["expires"]:
-        raise MeiError("签名索引尚未生效或已过期")
+    now = time.time()
+    if now >= doc["expires"]:
+        raise ExpiredChannelError("签名索引已过期")
+    if now < doc["issued"]:
+        raise MeiError("签名索引尚未生效")
     if doc["expires"] - doc["issued"] > MAX_LIFETIME:
         raise MeiError("签名索引有效期超过 31 天")
 

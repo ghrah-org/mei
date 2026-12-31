@@ -431,6 +431,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     from mei.adapters.offline import register
 
     register(groups, execute)
+    from mei.adapters.ability_plan import register as register_resolve
+
+    register_resolve(groups, execute)
     register_projects(groups)
     register_package_commands(groups)
     _register_recipe(groups)
@@ -443,8 +446,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     build.set_defaults(func=execute, mei_action="build")
     register_protocol(groups)
     args = parser.parse_args(argv)
-    if args.root and getattr(args, "mei_scope", None) not in {"simulation", "installation"}:
-        parser.error("--root 仅适用于系统包变更或 status")
+    if args.root and getattr(args, "mei_scope", None) not in {
+        "simulation",
+        "installation",
+        "resolution",
+    }:
+        parser.error("--root 仅适用于系统包变更、resolve 或 status")
     if args.simulate and getattr(args, "mei_scope", None) != "simulation":
         parser.error("--simulate 仅适用于 add、remove、update")
     if not args.command:

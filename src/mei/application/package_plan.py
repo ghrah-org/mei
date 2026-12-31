@@ -57,6 +57,7 @@ def package_plan(
     exact: bytes | None = None,
     recover: Sequence[str] = (),
     also_remove: Sequence[str] = (),
+    provider_pins: dict[str, str] | None = None,
 ) -> dict:
     """旧选择取自已核验快照。无快照只模拟空根，禁止将预检当成安装回执。"""
     root, revision, platform = snapshot.identity() if snapshot else (root_id or "preview", 0, None)
@@ -105,6 +106,8 @@ def package_plan(
     )
     roots = (old.keys() | direct) - removed
     supplied = read_document("package-plan", exact) if exact is not None else None
+    if provider_pins and (supplied or action != "add" or not provider_pins.keys() <= names):
+        raise MeiError("提供方约束仅用于已明确请求提供包的新增预览")
     if supplied:
         selected = _replay(supplied, base, old, sources, removed, set(recover))
     elif action == "remove":
@@ -112,7 +115,7 @@ def package_plan(
     else:
         try:
             selected, report["excluded"] = Candidates(sources.by_hash.values()).solve(
-                roots, target, installed=old, updates=updates, removed=removed
+                roots, target, installed=old, updates=updates, removed=removed, pins=provider_pins
             )
         except ResolutionError as exc:
             return {

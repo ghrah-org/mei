@@ -13,7 +13,7 @@ from packaging_samples import BACKEND, WEB
 from test_package_recovery import sample
 
 from mei.application.offline import apply, preview, query_status
-from mei.channel import NAMESPACE, release_document
+from mei.channel import NAMESPACE, ExpiredChannelError, release_document
 from mei.cli import main
 from mei.errors import MeiError, MissingArchiveError
 from mei.index import Index, build_index, location
@@ -198,7 +198,9 @@ def test_expiry_prevents_replay_but_keeps_installed_state(channel, tmp_path, mon
     apply("add", [WEB], plan=encode_record(plan), operation="first", **options)
     future = time.time() + 900
     monkeypatch.setattr(time, "time", lambda: future)
-    with pytest.raises(MeiError, match="过期"):
+    with pytest.raises(ExpiredChannelError):
+        configure("sync")
+    with pytest.raises(ExpiredChannelError, match="过期"):
         preview("update", [WEB], **options)
     assert query_status(root)["revision"] == 1
 
